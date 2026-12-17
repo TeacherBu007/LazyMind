@@ -76,7 +76,8 @@ class ConnectionFallbackTests(unittest.TestCase):
                 directory = root / 'run'
                 directory.mkdir()
                 runner.prepare_connection(args, directory, 'image-workflow', 'revision', 'probe')
-                with patch.object(runner, 'dsh_connection_patch', return_value=[]):
+                with (patch.object(runner, 'dsh_connection_patch', return_value=[]),
+                      patch.object(subprocess, 'check_output', return_value=b'{"models":[{"slug":"fixture-model"}]}')):
                     command, env = runner.agent_command(agent, directory, args, ['node', str(root / 'cli/bin/codebuddy')])
                 with patch.object(runner, 'invoke_process', return_value={}) as invoke:
                     runner.invoke(command, env, 'probe', directory, 10)
@@ -95,6 +96,84 @@ class ConnectionFallbackTests(unittest.TestCase):
                 for path in args.private_profile_root.rglob('*'):
                     if path.is_file():
                         self.assertNotIn('fixture-upstream-key', path.read_text())
+
+    def test_managed_windows_codex_preserves_review_and_sandbox_on_start_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner.host_platform, 'IS_WINDOWS', True):
+            root = Path(tmp)
+            args = connection_fixture(root)
+            args.managed_models = True
+            args.providers_config = root / 'private.json'
+            args.private_profile_root = root / 'profiles'
+            runner.private_config(args.providers_config, json.dumps({'version': 1, 'llm': {
+                'api_key': 'fixture-upstream-key', 'base_url': 'https://model.example/v1',
+                'model': 'custom-llm', 'api': 'openai-responses'}}))
+            directory = root / 'run'
+            directory.mkdir()
+            main = {'slug': 'bundled-llm', 'context_window': 100000}
+            bundled = {'models': [main, {'slug': 'codex-auto-review'}, {'slug': 'gpt-5.6-luna'}]}
+            catalog = args.private_profile_root / 'run/models.json'
+            with (patch.dict(os.environ, {'LAZYMIND_CI_CODEX_HOME': str(root / 'codex'), 'OPENAI_API_KEY': 'private'}),
+                  patch.object(subprocess, 'check_output', return_value=json.dumps(bundled)) as export):
+                for session in (None, 'first-session'):
+                    command, env = runner.agent_command('codex', directory, args, ['node', 'codex.js'], session)
+                    self.assertIn('model_catalog_json=' + json.dumps(str(catalog)), command)
+                    self.assertEqual(json.loads(catalog.read_text()), {'models': [main]})
+                    for value in ('model="custom-llm"', 'sandbox_mode="workspace-write"', 'windows.sandbox="elevated"',
+                                  'approval_policy="on-request"', 'approvals_reviewer="auto_review"'):
+                        self.assertIn(value, command)
+                    self.assertEqual(env['CODEX_HOME'], str(root / 'codex'))
+                self.assertEqual(export.call_count, 1)
+                self.assertEqual(export.call_args.args[0], ['node', 'codex.js', 'debug', 'models', '--bundled'])
+                self.assertNotIn('OPENAI_API_KEY', export.call_args.kwargs['env'])
+                self.assertNotIn('LAZYMIND_CI_PROXY_CONFIG', export.call_args.kwargs['env'])
+
+    def test_windows_codex_image_helper_uses_loopback_without_pillow_or_provider_file(self):
+        from PIL import Image
+        stream = io.BytesIO()
+        Image.new('RGB', (1024, 1024), 'blue').save(stream, format='PNG')
+        payload = {'images': [{'b64_json': base64.b64encode(stream.getvalue()).decode()}]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner.host_platform, 'IS_WINDOWS', True):
+            root = Path(tmp).resolve()
+            directory = root / 'case'
+            directory.mkdir()
+            args = connection_fixture(root)
+            private = root / 'private.json'
+            runner.private_config(private, json.dumps({'version': 1, 'llm': {
+                'api_key': 'fixture-llm-key', 'base_url': 'https://model.example/v1',
+                'model': 'fixture-llm', 'api': 'openai-responses'}, 'image': {
+                'api_key': 'fixture-image-key', 'base_url': 'https://image.example/v1',
+                'model': 'fixture-image', 'api': 'siliconflow-images'}}))
+            env = runner.clean_env(args.home, args.server, 'codex')
+            env.update(LAZYMIND_CI_MANAGED_AGENT='codex', LAZYMIND_CI_PROXY_CONFIG=str(private))
+            output = directory / 'generated-base.png'
+            def helper(command, child_env, prompt, cwd, timeout):
+                return {'process': subprocess.run([sys.executable, '-S', str(runner.SCRIPT), 'provider-image',
+                    '--managed-models', '--image-output', str(output), '--image-prompt', 'white cat'],
+                    cwd=cwd, env=child_env, timeout=timeout, capture_output=True, encoding='utf-8')}
+            with (patch.object(runner, 'invoke_process', side_effect=helper),
+                  patch.object(runner.providers, 'request_json', return_value=payload) as generate):
+                for mode, workflow in [('probe', 'image-workflow'), ('business', 'paper-writing'),
+                                       ('business', 'image-workflow')]:
+                    runner.prepare_connection(args, directory, workflow, 'revision', mode)
+                    turn = runner.invoke(['codex', '-'], env, '', directory, 10)
+                    process = turn['process']
+                    if mode != 'business' or workflow != 'image-workflow':
+                        self.assertNotEqual(process.returncode, 0)
+                        self.assertFalse(output.exists())
+                        generate.assert_not_called()
+                        continue
+                    self.assertEqual(process.returncode, 0, process.stderr)
+                    self.assertNotIn('fixture-image-key', process.stdout)
+                    result = json.loads(process.stdout)
+                    self.assertEqual(result['original_size'], [1024, 1024])
+                    self.assertEqual(result['sha256'], hashlib.sha256(output.read_bytes()).hexdigest())
+                    self.assertEqual(Path(result['local_path']), output)
+                    with Image.open(output) as image:
+                        self.assertEqual(image.size, (512, 512))
+                        self.assertEqual(image.getpixel((0, 0)), (0, 0, 255))
+                generate.assert_called_once()
+                self.assertEqual(generate.call_args.args[2], {'model': 'fixture-image', 'prompt': 'white cat',
+                    'image_size': '1024x1024', 'num_inference_steps': 20})
 
     def test_custom_workbuddy_provider_keys_stay_with_parent_and_profiles_use_proxy_references(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -781,6 +860,17 @@ timer.cancel()
         with self.assertRaises(RuntimeError):
             runner.unpack({"result": {"isError": True, "content": [{"type": "text", "text": "private payload"}]}})
         self.assertEqual(runner.unpack({"result": {"content": [{"type": "text", "text": '{"workflows": []}'}]}}), {"workflows": []})
+
+    def test_codex_image_failure_records_only_exit_code_and_known_markers(self):
+        event = {'type': 'item.completed', 'item': {'type': 'command_execution', 'status': 'failed',
+            'command': 'python helper.py provider-image --image-prompt secret-text', 'exit_code': 1,
+            'aggregated_output': 'ci_image_write_failed https://storage.example/?signature=private'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [sys.executable, '-c', 'print(' + repr(json.dumps(event)) + ')']
+            result = runner.invoke_process(command, os.environ.copy(), '', Path(tmp), 5)
+        self.assertEqual(result['diagnostics'], ['provider_image_exit_1', 'ci_image_write_failed'])
+        self.assertNotIn('secret-text', json.dumps(result))
+        self.assertNotIn('signature', json.dumps(result))
 
     def test_diagnostics_redact_credentials(self):
         result = runner.safe_diagnostic("Authorization: Bearer secret-value token=private-value password=hidden")

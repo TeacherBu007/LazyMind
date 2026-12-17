@@ -645,6 +645,29 @@ def dsh_connection_patch(command, env, args):
         raise ConnectionGuardError("dsh_configuration_inspection_failed") from None
 
 
+def codex_review_catalog(command, env, profile, model):
+    """Let the independent reviewer use the only LLM allowed by this CI proxy."""
+    path = profile / 'models.json'
+    if not path.exists():
+        # Codex 0.151.0 uses a separate approval model when present in its
+        # catalog. Preserve bundled capabilities and its native fallback for
+        # custom model IDs. The ordinary review_model setting is for /review.
+        clean = {k: v for k, v in env.items() if not k.startswith('LAZYMIND_CI_')
+                 and not k.endswith(('_API_KEY', '_AUTH_TOKEN'))}
+        try:
+            raw = subprocess.check_output([*command, 'debug', 'models', '--bundled'],
+                                          env=clean, stderr=subprocess.DEVNULL, timeout=30)
+            entries = json.loads(raw)['models']
+            models = [entry for entry in entries if entry['slug'] == model
+                      or entry['slug'] not in ('codex-auto-review', 'gpt-5.6-luna')]
+            if not models:
+                raise ValueError
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            raise providers.ProviderConfigurationError('无法加载 Codex 内置审批模型目录。') from None
+        private_config(path, json.dumps({'models': models}))
+    return path
+
+
 def agent_command(name, directory, args, command, session=None):
     entry = {"command": sys.executable,
              "args": [str(SCRIPT), "observe", "--cli", args.cli, "--trace", str(directory / "mcp.jsonl"),
@@ -690,12 +713,13 @@ def agent_command(name, directory, args, command, session=None):
                     overrides.extend(["--config", dotted + "=" + json.dumps(item)])
         flatten(settings)
         if managed:
-            # The fixed CI fixture invokes the trusted image provider helper.
-            # Give that job's workspace sandbox its required network access;
-            # keep filesystem write limits and the approval reviewer enabled.
+            # The trusted helpers need network access to the per-turn proxy.
             overrides += ['--config', 'sandbox_workspace_write.network_access=true']
-            if host_platform.IS_WINDOWS and os.environ.get('LAZYMIND_CI_CODEX_HOME'):
-                overrides += ['--config', 'windows.sandbox="elevated"']
+            if host_platform.IS_WINDOWS:
+                catalog = codex_review_catalog(command, env, profile, managed['llm']['model'])
+                overrides += ['--config', 'model_catalog_json=' + json.dumps(str(catalog))]
+                if os.environ.get('LAZYMIND_CI_CODEX_HOME'):
+                    overrides += ['--config', 'windows.sandbox="elevated"']
         cmd = command + ["exec"]
         if session:
             cmd += ["resume", session]
@@ -1336,7 +1360,9 @@ def invoke(command, env, prompt, directory, timeout):
         context = json.loads(context_file.read_text(encoding='utf-8')) if context_file.is_file() else {}
         native_export = ppt_export_callback(directory, env) if (context.get('mode') == 'business'
                         and context.get('workflow_id') == 'ppt-workflow' and env.get('LAZYMIND_CI_MANAGED_AGENT')) else None
-        with providers.ModelProxy(supplied, ppt_export=native_export) as proxy:
+        static_image = (host_platform.IS_WINDOWS and env.get('LAZYMIND_CI_MANAGED_AGENT') == 'codex'
+                        and context.get('mode') == 'business' and context.get('workflow_id') == 'image-workflow')
+        with providers.ModelProxy(supplied, ppt_export=native_export, static_image=static_image) as proxy:
             child_env = {k: v for k, v in env.items() if not k.startswith('LAZYMIND_CI_') and not k.endswith(('_API_KEY', '_AUTH_TOKEN'))}
             child_env.update(CODEBUDDY_BASE_URL=proxy.base_url, CODEBUDDY_API_KEY=proxy.token,
                              LAZYMIND_CI_LLM_BASE_URL=proxy.base_url, LAZYMIND_CI_IMAGE_BASE_URL=proxy.base_url,
@@ -1419,6 +1445,14 @@ def invoke_process(command, env, prompt, directory, timeout):
             item = event.get("item", {})
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 last_message = diagnostic(item.get("text", ""))
+            elif (kind == 'item.completed' and isinstance(item, dict) and item.get('type') == 'command_execution'
+                  and 'provider-image' in str(item.get('command')) and item.get('status') != 'completed'):
+                # Never retain command text, output, prompts or signed storage URLs.
+                code = item.get('exit_code')
+                diagnostics.append('provider_image_exit_' + (str(code) if type(code) is int else 'unavailable'))
+                for marker in ('ci_image_loopback_required', 'ci_image_proxy_failed', 'ci_image_write_failed'):
+                    if marker in str(item.get('aggregated_output')):
+                        diagnostics.append(marker)
             elif kind == 'assistant' and isinstance(event.get('message'), dict):
                 for part in event['message'].get('content', []):
                     if isinstance(part, dict) and part.get('type') == 'text':
@@ -1583,11 +1617,15 @@ def run_case(args, agent, case, commands):
                            '成功后通过 output.local_path、output.content_type=file 发布实际文件到 native_pptx，再完成工作流步骤。')
             if case == 'meme' and 'image' in supplied:
                 route_path = args.private_profile_root / directory.name / 'providers.json'
-                helper = host_platform.shell_command([sys.executable, str(SCRIPT), 'provider-image', '--providers-config', str(route_path),
+                managed_image = host_platform.IS_WINDOWS and agent == 'codex' and getattr(args, 'managed_models', False)
+                route = ['--managed-models'] if managed_image else ['--providers-config', str(route_path)]
+                helper = host_platform.shell_command([sys.executable, str(SCRIPT), 'provider-image', *route,
                                      '--image-output', str(directory / 'generated-base.png'), '--image-prompt', '<本步骤的无文字英文生图提示词>'])
+                wait_hint = ('使用 PowerShell 在沙箱内执行，命令超时设置为 300000 毫秒。若命令仍在执行，等待同一进程返回。'
+                             if managed_image else '')
                 prompt += ('\n本次 CI 使用已验证的独立生图服务。generate_image 步骤通过宿主终端执行以下可信辅助程序发起真实生图：\n'
-                           + helper + '\n不要使用 Agent 默认生图工具或替代模型，不要读取配置内容或环境变量。'
-                           '辅助程序从私有配置读取密钥并返回真实512方图路径和哈希；将同一个真实文件发布到 generated_base_image 和 generated_image_output。'
+                           + helper + '\n' + wait_hint + '不要使用 Agent 默认生图工具或替代模型，不要读取配置内容或环境变量。'
+                           '在本次测试目录内执行一次，辅助程序通过本轮代理返回真实512方图路径和哈希。将同一个真实文件发布到 generated_base_image 和 generated_image_output。'
                            '本用例为普通静态生图，不调用字幕工具，不添加文字。验收时仅豁免生图服务自动附带的 AI 生成类水印。按工作流契约结束。')
         if args.probe:
             prompt = ("只调用lazymind MCP的workflow.list和workflow.get，不创建运行、不生成文件。"
@@ -1679,13 +1717,18 @@ def main():
         return 0 if result.get('status') == 'ok' else 1
     if args.action in ('config-check', 'provider-image'):
         try:
+            if args.action == 'provider-image':
+                if not args.image_output or not args.image_prompt:
+                    parser.error('provider-image 需要 --image-output 和 --image-prompt')
+                if args.managed_models:
+                    result = providers.proxy_image(args.image_prompt, args.image_output)
+                    print(json.dumps(result, ensure_ascii=False))
+                    return 0
             supplied = providers.load(args.providers_config, required=True,
                 require_image=args.action == 'provider-image' or args.case in ('meme', 'all'))
             if args.action == 'config-check':
                 print(json.dumps({'configured': True, 'providers': providers.public(supplied), 'keys': 'omitted'}, ensure_ascii=False, indent=2))
             else:
-                if not args.image_output or not args.image_prompt:
-                    parser.error('provider-image 需要 --image-output 和 --image-prompt')
                 print(json.dumps(providers.generate_image(supplied, args.image_prompt, args.image_output), ensure_ascii=False))
             return 0
         except providers.ProviderConfigurationError as error:
