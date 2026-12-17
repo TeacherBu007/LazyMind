@@ -1057,16 +1057,15 @@ def finish_run(args, result, directory, client, commands):
     deadline = time.monotonic() + max(0, args.timeout - result.get("connection_probe_seconds", 0)
                                      - sum(t.get("seconds", 0) for t in result["turns"]))
     result.setdefault("review_receipts", [])
-    previous_version, idle_turns = None, 0
-    for _ in range(args.max_turns + 1):
-        state = client.call("workflow.state", session_id=session)
+
+    def settle_if_terminal(state):
         control = state.get("control", {})
         result["continuation"] = control.get("continuation")
         result["workflow_completed"] = state.get("projection", {}).get("completed", False)
         write_json(directory / "state.json", state)
         if control.get("automatic_retry_steps"):
             result.update(status="failed", reason="business_step_failed:" + ",".join(control["automatic_retry_steps"]))
-            return
+            return True
         if result["continuation"] == "completed" and result["workflow_completed"]:
             inventory, checks, slots = collect_artifacts(client, args, session, directory, result["case"])
             result.update(artifacts=inventory, artifact_checks=checks)
@@ -1078,10 +1077,17 @@ def finish_run(args, result, directory, client, commands):
                               reason='host_execution_failed_after_business_completion' if abnormal_exit else None)
             else:
                 result.update(status="failed", reason="required_published_artifact_not_verified")
-            return
+            return True
         if result["continuation"] in ("stopped", "failed", "binding_required"):
             result.update(status="blocked" if result["continuation"] == "binding_required" else "failed",
                           reason="workflow_" + str(result["continuation"]))
+            return True
+        return False
+
+    previous_version, idle_turns = None, 0
+    for _ in range(args.max_turns + 1):
+        state = client.call("workflow.state", session_id=session)
+        if settle_if_terminal(state):
             return
         if state.get("state_version") == previous_version:
             idle_turns += 1
@@ -1092,6 +1098,7 @@ def finish_run(args, result, directory, client, commands):
             result.update(status="blocked", reason="agent_did_not_advance_workflow")
             return
         if result["continuation"] == "awaiting_user":
+            control = state["control"]
             if control.get("input_request"):
                 result.update(status="blocked", reason="unexpected_user_input_required")
                 return
@@ -1109,6 +1116,9 @@ def finish_run(args, result, directory, client, commands):
                     "review_id": review["id"], "review_version": review["version"], "manifest_hash": review["manifest_hash"]})
                 result["review_receipts"].append({"review_id": review["id"], "version": review["version"], "receipt": receipt.get("receipt")})
                 state = client.call("workflow.state", session_id=session)
+                # Approval can finish the run without another Agent turn.
+                if settle_if_terminal(state):
+                    return
         if time.monotonic() >= deadline or len(result["turns"]) >= args.max_turns:
             break
         host_session = next((t["host_session_id"] for t in reversed(result["turns"]) if t.get("host_session_id")), None)

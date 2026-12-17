@@ -698,6 +698,47 @@ timer.cancel()
             self.assertEqual(result['status'], 'failed')
             self.assertEqual(result['reason'], 'host_execution_failed_after_business_completion')
 
+    def test_workbuddy_image_review_resumes_only_unfinished_work(self):
+        review = {'status': 'pending', 'id': 'review', 'version': 1, 'manifest_hash': 'manifest'}
+        for host, max_turns, needs_resume, slot in [
+            (None, 2, False, 'generated_image_output'),
+            ('host', 1, False, 'generated_image_output'),
+            ('host', 2, False, 'generated_base_image'),
+            ('host', 2, True, 'generated_image_output'),
+        ]:
+            with self.subTest(host=host, max_turns=max_turns, resume=needs_resume, slot=slot), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                (directory / 'mcp.jsonl').write_text(json.dumps({
+                    'tool': 'workflow.start', 'session_id': 'run', 'revision_id': 'revision'}) + '\n')
+                args = SimpleNamespace(timeout=30, max_turns=max_turns, approve_test_reviews=True,
+                                       home=directory, server='http://localhost:8090')
+                turn = {'host_session_id': host, 'exit_code': 0, 'timed_out': False, 'seconds': .01}
+                result = {'agent': 'workbuddy', 'case': 'meme', 'revision_id': 'revision', 'turns': [turn]}
+
+                def read_state(name, **kwargs):
+                    self.assertEqual(name, 'workflow.state')
+                    if not approve.called:
+                        return {'control': {'continuation': 'awaiting_user', 'reviews': [review]}, 'state_version': 1}
+                    if needs_resume and not invoke.called:
+                        return {'control': {'continuation': 'continue'}, 'state_version': 2}
+                    return {'control': {'continuation': 'completed'}, 'projection': {'completed': True}, 'state_version': 3}
+
+                client = SimpleNamespace(call=read_state)
+                with (patch.object(runner.LocalAPI, 'request', return_value={}) as approve,
+                      patch.object(runner, 'agent_command', return_value=(['fixture'], {})),
+                      patch.object(runner, 'invoke', return_value=turn) as invoke,
+                      patch.object(runner, 'collect_artifacts', return_value=([], [{'width': 512}], {slot})) as collect):
+                    runner.finish_run(args, result, directory, client, {'workbuddy': ['fixture']})
+                approve.assert_called_once()
+                self.assertEqual(invoke.call_count, int(needs_resume))
+                collect.assert_called_once_with(client, args, 'run', directory, 'meme')
+                if slot == 'generated_image_output':
+                    self.assertEqual(result['status'], 'passed')
+                    self.assertTrue(result['business_artifacts_verified'])
+                else:
+                    self.assertEqual(result['status'], 'failed')
+                    self.assertEqual(result['reason'], 'required_published_artifact_not_verified')
+
     def test_resumed_host_error_with_zero_exit_stops_further_turns(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
