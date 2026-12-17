@@ -438,6 +438,101 @@ class ConnectionFallbackTests(unittest.TestCase):
                     stream.close()
 
 
+class PaperStartupTests(unittest.TestCase):
+    def test_relay_exposes_real_questions_without_prefilling_answers_or_logging_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = connection_fixture(root)
+            args.cli = str(root / 'fixture-connector.py')
+            Path(args.cli).write_text('''import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    args = request["params"]["arguments"]
+    assert args["clarification_values"] == {"paper_writing_scope": "new_paper"}
+    pending = {"status": "needs_input", "workflow_id": "paper-writing", "revision_id": "revision",
+               "missing_clarification_fields": ["target_venue", "reference_count"],
+               "questions": [{"id": "target_venue", "text": "private question"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"structuredContent": pending}}), flush=True)
+''')
+            runner.prepare_connection(args, root, 'paper-writing', 'revision', 'business')
+            request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+                'name': 'workflow.start', 'arguments': {'workflow_id': 'paper-writing', 'revision_id': 'revision',
+                'clarification_values': {'paper_writing_scope': 'new_paper'}}}}
+            process = subprocess.run([sys.executable, str(runner.SCRIPT), 'observe', '--cli', args.cli,
+                '--trace', str(root / 'mcp.jsonl'), '--connection-context', str(root / 'connection.json')],
+                input=json.dumps(request) + '\n', capture_output=True, text=True, timeout=5, check=True)
+            self.assertEqual(runner.unpack(json.loads(process.stdout))['status'], 'needs_input')
+            events = runner.trace_events(root)
+            self.assertNotIn('private question', json.dumps(events))
+            self.assertEqual(runner.pending_paper_start(events)['paper_question_fields'], ['target_venue', 'reference_count'])
+
+    def test_one_answer_in_same_host_conversation_then_normal_outline_review(self):
+        for agent, fields in [('codex', ['target_venue']), ('workbuddy', ['target_venue', 'reference_count']),
+                              ('deepseek-harness', ['target_venue', 'reference_count'])]:
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                args = connection_fixture(directory)
+                args.max_turns, args.approve_test_reviews = 6, False
+                result = {'case': 'paper', 'agent': agent, 'revision_id': 'revision', 'status': 'running',
+                          'connection_context': runner.connection_snapshot(args), 'connection_probe_seconds': 2,
+                          'turns': [{'seconds': 3, 'exit_code': 0, 'host_session_id': 'host'}]}
+                pending = {'event': 'tool_result', 'tool': 'workflow.start', 'workflow_id': 'paper-writing',
+                           'revision_id': 'revision', 'status': 'needs_input', 'paper_question_fields': fields}
+                trace = directory / 'mcp.jsonl'
+                trace.write_text(json.dumps(pending) + '\n')
+
+                def reply(command, env, prompt, cwd, timeout):
+                    self.assertEqual(timeout, 15)
+                    self.assertIn('"target_venue": "general"', prompt)
+                    self.assertEqual('"reference_count": "0"' in prompt, 'reference_count' in fields)
+                    self.assertIn('idempotency_key', prompt)
+                    with trace.open('a') as stream:
+                        stream.write(json.dumps({'event': 'tool_result', 'tool': 'workflow.start',
+                            'revision_id': 'revision', 'session_id': 'run', 'status': 'started'}) + '\n')
+                    return {'exit_code': 0, 'seconds': 1, 'host_session_id': 'host'}
+
+                review = {'control': {'continuation': 'awaiting_user', 'reviews': [{'status': 'pending'}]}}
+                client = SimpleNamespace(call=lambda name, **kwargs: review)
+                with (patch.object(runner, 'agent_command', return_value=([agent], {})) as command,
+                      patch.object(runner, 'invoke', side_effect=reply) as invoke):
+                    runner.finish_run(args, result, directory, client, {agent: [agent]})
+                command.assert_called_once_with(agent, directory, args, [agent], 'host')
+                self.assertEqual(invoke.call_count, 1)
+                self.assertEqual(result['session_id'], 'run')
+                self.assertEqual(result['paper_answer_fields'], fields)
+                self.assertEqual(result['reason'], 'test_user_review_required')
+
+    def test_unknown_fields_missing_materials_and_existing_sessions_do_not_get_answers(self):
+        self.assertEqual(runner.paper_question_fields({'questions': [{'id': 'target_venue'}]}), ['target_venue'])
+        for extra in [{'missing_inputs': ['research_materials']}, {'questions': [{'id': 'unknown'}]},
+                      {'questions': [{'id': 'target_venue', 'attachment': {'required': True}}]}]:
+            self.assertEqual(runner.paper_question_fields({'missing_clarification_fields': ['target_venue'], **extra}), [])
+        event = {'event': 'tool_result', 'tool': 'workflow.start', 'status': 'needs_input', 'workflow_id': 'paper-writing'}
+        self.assertIsNone(runner.pending_paper_start([{'tool': 'workflow.start', 'session_id': 'run'}, event]))
+        self.assertIsNone(runner.pending_paper_start([event, {**event, 'error': True}]))
+
+    def test_repeat_question_stops_after_one_answer_and_errors_stay_failures(self):
+        pending = {'event': 'tool_result', 'tool': 'workflow.start', 'workflow_id': 'paper-writing',
+                   'revision_id': 'revision', 'status': 'needs_input', 'paper_question_fields': ['target_venue']}
+        for second, status, reason in [
+            (pending, 'blocked', 'paper_start_input_required'),
+            ({'event': 'tool_result', 'tool': 'workflow.start', 'error': True}, 'failed', 'expected_one_real_workflow_session'),
+        ]:
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                args = connection_fixture(directory)
+                args.max_turns = 6
+                result = {'case': 'paper', 'agent': 'codex', 'revision_id': 'revision',
+                          'connection_context': runner.connection_snapshot(args),
+                          'turns': [{'seconds': 1, 'host_session_id': 'host'}]}
+                with (patch.object(runner, 'trace_events', side_effect=[[pending], [pending, second]]),
+                      patch.object(runner, 'agent_command', return_value=(['codex'], {})),
+                      patch.object(runner, 'invoke', return_value={'exit_code': 0, 'seconds': 1}) as invoke):
+                    runner.finish_run(args, result, directory, None, {'codex': ['codex']})
+                self.assertEqual(invoke.call_count, 1)
+                self.assertEqual((result['status'], result['reason']), (status, reason))
+
+
 class RunnerBoundaryTests(unittest.TestCase):
     def test_native_export_rejects_external_directories_commands_and_symlinks_before_starting_processes(self):
         with tempfile.TemporaryDirectory() as tmp:

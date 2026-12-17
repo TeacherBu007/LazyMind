@@ -32,6 +32,7 @@
 - Python 的 CI 兼容约束见 `scripts/ci-agent-tools/python-constraints.txt`。UMAP / Numba / llvmlite 使用同时提供 Python 3.11 双平台预编译包的版本，避免无人值守环境临时编译 LLVM；不修改本机私有兼容配置。
 - 前端构建沿用项目 macOS 安装包工作流的 4 GiB Node 堆内存设置，避免 Vite 构建超出默认堆限制。
 - Windows 在启动服务前预编译 Core，避免两核虚拟机的首次 Go 编译超过 Chat 等待 Core 的五分钟窗口。连接器宿主标识通过正常 Go CLI 初始化；账号仍通过正常认证取得。
+- 论文用例先提交研究材料、写作方向、语言和篇幅。收到 `workflow.start` 的 `needs_input` 后，测试控制器才在原 Agent 会话中一次回答缺少的已知字段。默认投稿目标为通用学术标准（`general`），参考文献为 0 篇。答案集中在 `scripts/agent_e2e.py` 的 `PAPER_START_ANSWERS`。遇到缺少附件、未知问题或再次追问时，用例标记为阻塞。大纲审核仍由 `approve_test_reviews` 控制，JUnit 中的 `paper_answer_fields` 记录本次答复涉及的字段。
 - Codex 0.151.0、DeepSeek Harness 0.2.1-rc.2，使用 `scripts/ci-agent-tools/` 下各自的锁文件安装。每个 Job 只安装所选 Agent，单个 Job 运行 `all` 时安装三个。WorkBuddy 5.11.4.44121853 来自官方更新服务，安装前核对固定 SHA-256。使用的是 WorkBuddy 自带的 CLI。
 - PPT 导出依赖使用工作流自带锁文件安装，并安装、实际启动 Chromium。
 - PPT 用例固定选择原生输出：`workflow.start` 显式传入 `clarification_values.presentation_output_format=native_pptx`，分析阶段保持该值。控制器将这个固定用例已确认的输出选择绑定到实际 MCP 启动请求；Agent 遗漏该字段或误选 HTML 时也以 `native_pptx` 启动，保留其他启动答案、固定 revision 和幂等键，并在调用摘要记录实际绑定的输出格式。该绑定只作用于本套 CI 的 PPT 用例，不改变产品中用户选择 HTML 的行为。宿主导出使用的 HTML 仅为内部中间文件，不发布为工作流 HTML 预览；最终向 `native_pptx` 发布真实 PPTX。

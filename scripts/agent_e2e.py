@@ -40,8 +40,20 @@ SCRIPT = Path(__file__).resolve()
 AGENTS = ("codex", "workbuddy", "deepseek-harness")
 CASES = {
     "ppt": ("ppt-workflow", "使用 PPT 工作流，根据本目录 materials.md 制作3页中文演示文稿。主题为检索增强生成测试，受众为软件测试工程师，科研风格、白底黑字，禁用AI背景图，不联网、不使用模板。最终输出选择原生 PPTX（presentation_output_format=native_pptx），不选择 HTML 工作流分支。必须交付可下载的PPTX，包含目标、方法和结论，不得把HTML预览当成PPTX交付。"),
-    "paper": ("paper-writing", "使用论文写作工作流，仅根据本目录 materials.md 写一篇约800字的中文短论文，主题为检索增强生成系统的功能测试方法。输入是研究材料，先生成论文大纲，经测试用户确认后生成正文并结束。无需选题、文献搜索、实验、数据分析或同行审稿。不得编造文献、实验或数据，明确本文为方法说明。必须保存大纲和正文。"),
+    "paper": ("paper-writing", "使用论文写作工作流，仅根据本目录 materials.md 写一篇约800字的中文短论文，主题为检索增强生成系统的功能测试方法。"
+              "将材料绑定到 research_materials。首次调用 workflow.start 时，在 clarification_values 中传入 paper_writing_scope=new_paper、"
+              "研究方向、语言和篇幅。投稿目标和参考文献数量留到工作流提问后由测试用户确认，不要自行推断。"
+              "先生成论文大纲，经测试用户确认后生成正文并结束。无需选题、文献搜索、实验、数据分析或同行审稿。"
+              "不得编造文献、实验或数据，明确本文为方法说明。必须保存大纲和正文。"),
     "meme": ("image-workflow", "使用 image-workflow 工作流生成一张最简单的白色小猫图片，512×512。主体清晰，不要求特定动作，不添加字幕或其他文字。验收时，生图服务自动附带的 AI 生成类水印不计为文字。只生成一张静态图片，不要视频、GIF或图片合集。不联网搜索。必须真实调用生图能力，并发布可下载的最终图片文件；不能仅发布路径或文字说明后判成功。"),
+}
+# The test user answers only after the real workflow asks for missing fields.
+PAPER_START_ANSWERS = {
+    "target_venue": "general",
+    "reference_count": "0",
+    "research_direction": "检索增强生成系统的功能测试方法",
+    "paper_language": "zh-CN",
+    "word_target": "约800字",
 }
 MATERIALS = """# 检索增强生成系统的功能测试方法
 
@@ -277,6 +289,24 @@ class MCP:
                 self.process.wait()
 
 
+def paper_question_fields(value):
+    """Keep only known field IDs, never question text, attachments or user data."""
+    if value.get("missing_inputs"):
+        return []
+    fields = value.get("missing_clarification_fields", [])
+    questions = value.get("questions", [])
+    if not isinstance(fields, list) or not isinstance(questions, list):
+        return []
+    fields = list(fields)
+    for question in questions:
+        if not isinstance(question, dict) or question.get("attachment"):
+            return []
+        fields.append(question.get("id"))
+    if any(not isinstance(key, str) or key not in PAPER_START_ANSWERS for key in fields):
+        return []
+    return list(dict.fromkeys(fields))
+
+
 def observe(args):
     """Transparent MCP relay: only allowlisted protocol evidence goes to disk."""
     context = json.loads(Path(args.connection_context).read_text(encoding='utf-8')) if args.connection_context else None
@@ -355,6 +385,9 @@ def observe(args):
                         for key in ("session_id", "workflow_id", "revision_id", "status"):
                             if isinstance(value.get(key), str):
                                 event[key] = value[key]
+                        if (name == "workflow.start" and value.get("workflow_id") == "paper-writing"
+                                and value.get("status") == "needs_input"):
+                            event["paper_question_fields"] = paper_question_fields(value)
                         state = value.get("state") or value
                         event["continuation"] = state.get("control", {}).get("continuation")
                     record(event)
@@ -944,8 +977,73 @@ def collect_artifacts(client, args, session, directory, case):
     return public, checks, slots
 
 
+def pending_paper_start(events):
+    """Only a real, unanswered start can accept test-user input."""
+    latest = None
+    for event in events:
+        if event.get("tool") != "workflow.start":
+            continue
+        if event.get("session_id"):
+            return None
+        if event.get("event") == "tool_result":
+            latest = event
+    if (latest and not latest.get("error") and latest.get("workflow_id") == "paper-writing"
+            and latest.get("status") == "needs_input"):
+        return latest
+    return None
+
+
+def answer_paper_start(args, result, directory, commands, pending, previous_count):
+    """Reply once in the original Agent conversation, before a Workflow session exists."""
+    fields = pending.get("paper_question_fields")
+    if pending.get("revision_id") != result["revision_id"]:
+        result.update(status="failed", reason="workflow_revision_mismatch")
+        return
+    if not fields or result.get("paper_answer_fields") or any(key not in PAPER_START_ANSWERS for key in fields):
+        result.update(status="blocked", reason="paper_start_input_required")
+        return
+    turns = result["turns"]
+    session = turns[-1].get("host_session_id") if turns else None
+    if not session:
+        result.update(status="blocked", reason="host_session_id_unavailable_for_resume")
+        return
+    budget = int(args.timeout - result.get("connection_probe_seconds", 0) - sum(t.get("seconds", 0) for t in turns))
+    if budget <= 0 or len(turns) >= args.max_turns:
+        result.update(status="failed", reason="execution_budget_exhausted")
+        return
+    answers = {key: PAPER_START_ANSWERS[key] for key in fields}
+    prompt = (f"测试用户已确认本次启动答案 {json.dumps(answers, ensure_ascii=False)}。"
+              "把答案合并到上次返回的 clarification_values 中，保留原 workflow_id、revision_id、request_context 和研究材料，"
+              "使用新的 idempotency_key 再调用一次 workflow.start。启动成功后直接生成并保存大纲，等待测试用户审核。"
+              "不要检索文献或自行审批。若仍需输入，请停下。")
+    assert_connection(args, result["connection_context"])
+    command, env = agent_command(result["agent"], directory, args, commands[result["agent"]], session)
+    result["paper_answer_fields"] = fields
+    turn = invoke(command, env, prompt, directory, budget)
+    turns.append(turn)
+    assert_connection(args, result["connection_context"])
+    write_json(directory / "result.json", result)
+    if turn.get("host_error") or turn.get("exit_code") or turn.get("timed_out"):
+        reason = provider_block_reason(turn)
+        failure = "execution_budget_exhausted" if turn.get("timed_out") else "host_execution_error"
+        result.update(status="blocked" if reason else "failed", reason=reason or failure)
+        return
+    events = trace_events(directory)
+    result["tools_called"] = sorted({e["tool"] for e in events if e.get("event") == "tool_call"})
+    if pending_paper_start(events[previous_count:]):
+        result.update(status="blocked", reason="paper_start_input_required")
+        return
+    return events
+
+
 def finish_run(args, result, directory, client, commands):
     events = trace_events(directory)
+    if result.get("case") == "paper" and (pending := pending_paper_start(events)):
+        last = result["turns"][-1] if result["turns"] else {}
+        if not (last.get("exit_code") or last.get("timed_out") or last.get("host_error")):
+            events = answer_paper_start(args, result, directory, commands, pending, len(events))
+            if events is None:
+                return
     starts = [e for e in events if e.get("tool") == "workflow.start" and e.get("session_id")]
     sessions = {e["session_id"] for e in starts}
     if len(sessions) != 1:
@@ -1071,6 +1169,8 @@ def report(args):
             skipped += 1
             ET.SubElement(test, "skipped", message=value.get("reason") or value["status"])
         evidence = {k: value.get(k) for k in ('directory', 'session_id', 'revision_id', 'artifact_checks', 'business_artifacts_verified')}
+        if value.get("paper_answer_fields"):
+            evidence["paper_answer_fields"] = value["paper_answer_fields"]
         evidence['host_execution'] = [{k: turn.get(k) for k in ('exit_code', 'timed_out', 'host_error', 'seconds')}
                                       for turn in value.get('turns', [])]
         ET.SubElement(test, "system-out").text = json.dumps(evidence, ensure_ascii=False)
