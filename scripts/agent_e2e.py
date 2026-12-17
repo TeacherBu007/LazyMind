@@ -33,6 +33,7 @@ import zipfile
 from pathlib import Path
 
 import agent_e2e_platform as host_platform
+import agent_e2e_ppt_review as ppt_review
 import agent_e2e_providers as providers
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -533,14 +534,35 @@ def doctor(args):
     return 0 if len(result["workflows"]) == 3 else 1
 
 
-def build_cli(args):
+def build_cli(args, *, retry_downloads=False):
     target = Path(args.output).resolve() / 'bin' / host_platform.executable_name('lazymind')
     target.parent.mkdir(parents=True, exist_ok=True)
     source_hash = connector_source_hash()
     temporary = target.with_name("lazymind-build-" + uuid.uuid4().hex[:8])
     try:
-        subprocess.run(["go", "build", "-o", str(temporary), "./cmd/lazymind"],
-                       cwd=ROOT / "local/lazymind-cli", check=True, timeout=300)
+        attempts = 3 if retry_downloads else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                subprocess.run(["go", "build", "-o", str(temporary), "./cmd/lazymind"],
+                               cwd=ROOT / "local/lazymind-cli", check=True, timeout=300,
+                               stderr=subprocess.PIPE if retry_downloads else None, text=True, errors="replace")
+                break
+            except subprocess.CalledProcessError as error:
+                if not retry_downloads:
+                    raise
+                # Match a Go download failure on the same line as the transport error.
+                lines = (error.stderr or "").splitlines()
+                transient = any(re.search(
+                    r'Get "https?://[^"]+": .*'
+                    r'(?:operation timed out|i/o timeout|TLS handshake timeout|connection reset by peer)',
+                    line, re.IGNORECASE) for line in lines)
+                if not transient or attempt == attempts:
+                    for line in lines[-15:]:
+                        print(safe_diagnostic(re.sub(r'(?i)https?://[^\s"]+', '[URL]', line)), file=sys.stderr)
+                    raise
+                delay = 2 ** attempt
+                print(f"Transient Go module download failure. Retrying CLI build in {delay}s.", flush=True)
+                time.sleep(delay)
         if source_hash != connector_source_hash():
             raise ConnectionGuardError("connector_source_changed_during_build")
         record = {**provenance(temporary), "connector_source_hash": source_hash}
@@ -1095,6 +1117,13 @@ def finish_run(args, result, directory, client, commands):
             result.update(artifacts=inventory, artifact_checks=checks)
             expected = {"write_outline_document", "write_document_document"} if result["case"] == "paper" else {"native_pptx"} if result["case"] == "ppt" else {"generated_image_output"}
             if checks and expected <= slots:
+                if result.get('ppt_review_required'):
+                    receipts = [r for turn in result['turns'] for r in turn.get('ppt_reviews', [])]
+                    if not all(any(ppt_review.verified(r, check['sha256']) for r in receipts) for check in checks):
+                        result.update(status='failed', reason='published_pptx_visual_review_not_verified')
+                        return True
+                    for check in checks:
+                        check['visual_or_scientific_quality'] = 'final_pptx_pixel_review_passed'
                 result['business_artifacts_verified'] = True
                 abnormal_exit = any(t.get('exit_code') or t.get('timed_out') or t.get('host_error') for t in result['turns'])
                 result.update(status='failed' if abnormal_exit else 'passed',
@@ -1205,6 +1234,8 @@ def report(args):
         evidence = {k: value.get(k) for k in ('directory', 'session_id', 'revision_id', 'artifact_checks', 'business_artifacts_verified')}
         if value.get("paper_answer_fields"):
             evidence["paper_answer_fields"] = value["paper_answer_fields"]
+        if value.get('ppt_review_required'):
+            evidence['ppt_reviews'] = [r for t in value.get('turns', []) for r in t.get('ppt_reviews', [])]
         evidence['host_execution'] = [{k: turn.get(k) for k in ('exit_code', 'timed_out', 'host_error', 'seconds')}
                                       for turn in value.get('turns', [])]
         ET.SubElement(test, "system-out").text = json.dumps(evidence, ensure_ascii=False)
@@ -1286,8 +1317,8 @@ def resume_locked(args, path):
     return 0 if result["status"] == "passed" else 1
 
 
-def ppt_export_callback(directory, env):
-    """Trusted, offline native capability restricted to this fixed three-slide fixture."""
+def ppt_export_callback(directory, env, review=None):
+    """Offline export with optional final pixel review for the fixed three-slide fixture."""
     root = directory.resolve()
     lock = threading.Lock()
     calls = 0
@@ -1345,8 +1376,16 @@ def ppt_export_callback(directory, env):
                             if line.startswith('{') and line.endswith('}')), {})
             if tree.process.returncode or not payload.get('success') or payload.get('converted') != 3:
                 return {'status': 'failed', 'error': safe_diagnostic(payload.get('error') or stderr.decode('utf-8', errors='replace'))}
-            check = validate_file(deck / 'presentation.pptx', 'ppt')
-            return {'status': 'ok', 'path': str(deck / 'presentation.pptx'), **check}
+            path = deck / 'presentation.pptx'
+            check = validate_file(path, 'ppt')
+            if review:
+                receipt = review(path, export_env)
+                check = validate_file(path, 'ppt')
+                if not ppt_review.verified(receipt, check['sha256']):
+                    return {'status': 'failed', 'error': 'final_pptx_review_not_passed',
+                            'fallback_path': str(path), 'review': receipt}
+                check.update(review=receipt, visual_or_scientific_quality='final_pptx_pixel_review_passed')
+            return {'status': 'ok', 'path': str(path), **check}
         finally:
             lock.release()
     return export
@@ -1358,11 +1397,21 @@ def invoke(command, env, prompt, directory, timeout):
         supplied = providers.load(config_path, required=True)
         context_file = directory / 'connection.json'
         context = json.loads(context_file.read_text(encoding='utf-8')) if context_file.is_file() else {}
-        native_export = ppt_export_callback(directory, env) if (context.get('mode') == 'business'
-                        and context.get('workflow_id') == 'ppt-workflow' and env.get('LAZYMIND_CI_MANAGED_AGENT')) else None
+        native_export = (context.get('mode') == 'business' and context.get('workflow_id') == 'ppt-workflow'
+                         and env.get('LAZYMIND_CI_MANAGED_AGENT'))
         static_image = (host_platform.IS_WINDOWS and env.get('LAZYMIND_CI_MANAGED_AGENT') == 'codex'
                         and context.get('mode') == 'business' and context.get('workflow_id') == 'image-workflow')
-        with providers.ModelProxy(supplied, ppt_export=native_export, static_image=static_image) as proxy:
+        with providers.ModelProxy(supplied, static_image=static_image) as proxy:
+            receipts = []
+            if native_export:
+                def review(path, export_env):
+                    row = {'base_url': proxy.base_url, 'api_key': proxy.token,
+                           'model': supplied['llm']['model'], 'api': supplied['llm']['api']}
+                    receipt = ppt_review.review_export(path, export_env, row)
+                    receipts.append(receipt)
+                    return receipt
+                proxy.ppt_export = ppt_export_callback(directory, env,
+                    review if os.environ.get('LAZYMIND_CI_RUNTIME_PROVENANCE') else None)
             child_env = {k: v for k, v in env.items() if not k.startswith('LAZYMIND_CI_') and not k.endswith(('_API_KEY', '_AUTH_TOKEN'))}
             child_env.update(CODEBUDDY_BASE_URL=proxy.base_url, CODEBUDDY_API_KEY=proxy.token,
                              LAZYMIND_CI_LLM_BASE_URL=proxy.base_url, LAZYMIND_CI_IMAGE_BASE_URL=proxy.base_url,
@@ -1384,6 +1433,8 @@ def invoke(command, env, prompt, directory, timeout):
                     {'id': 'agent-default-model', 'config': {'provider': 'lazymind-ci',
                                                           'model': supplied['llm']['model']}}]))
             result = invoke_process(command, child_env, prompt, directory, timeout)
+            if receipts:
+                result['ppt_reviews'] = receipts
             result['provider_diagnostics'] = proxy.diagnostics[-8:]
             return result
     return invoke_process(command, env, prompt, directory, timeout)
@@ -1528,7 +1579,8 @@ def invoke_process(command, env, prompt, directory, timeout):
 
 def failure_diagnostics(result, directory):
     """Publish only bounded summaries; never raw events, tool inputs or profiles."""
-    fields = ("exit_code", "timed_out", "host_error", "seconds", "event_types", "diagnostics", "last_message", "provider_diagnostics")
+    fields = ("exit_code", "timed_out", "host_error", "seconds", "event_types", "diagnostics", "last_message",
+              "provider_diagnostics", "ppt_reviews")
     details = {"agent": result["agent"], "case": result["case"], "reason": result.get("reason"),
                "turns": [{k: turn.get(k) for k in fields} for turn in result.get("turns", [])],
                "connection_attempts": [{"status": attempt["status"],
@@ -1607,14 +1659,25 @@ def run_case(args, agent, case, commands):
         if supplied:
             result['provider_routes'] = providers.public(supplied)
             if case == 'ppt' and getattr(args, 'managed_models', False):
+                result['ppt_review_required'] = not args.probe and bool(os.environ.get('LAZYMIND_CI_RUNTIME_PROVENANCE'))
+                if result['ppt_review_required'] and not ppt_review.runtime_available():
+                    raise ConnectionGuardError('ppt_review_runtime_missing')
                 route_path = args.private_profile_root / directory.name / 'providers.json'
                 helper = host_platform.shell_command([sys.executable, str(SCRIPT), 'provider-ppt-export',
                     '--providers-config', str(route_path), '--deck-dir', str(directory / 'deck')])
                 prompt += ('\n本次 CI 的可信原生导出服务可调用已安装的 Chromium。请先在 deck/pages 写入上述三个 HTML 文件，'
+                           '讲稿分别写在同目录的 page_001.notes.txt、page_002.notes.txt、page_003.notes.txt，随导出写入备注。'
                            '然后通过宿主终端执行以下辅助命令导出真实 PPTX：\n' + helper +
                            '\n本次导出应使用该服务，避免 Agent 沙箱无法启动 Chromium。服务仅接受本测试 deck 目录、离线资源、'
                            '固定三页和禁用字体嵌入；不得伪造返回结果。这些 HTML 仅为内部导出材料，工作流仍须选择 native_pptx。'
                            '成功后通过 output.local_path、output.content_type=file 发布实际文件到 native_pptx，再完成工作流步骤。')
+                if result['ppt_review_required']:
+                    prompt += ('\n上述辅助命令同时承担宿主最终视觉审核。执行时给足 1200 秒，等待同一进程返回。'
+                               '它用 LibreOffice 渲染最终 PPTX 的每一页，由本轮配置的模型检查真实像素，'
+                               '并按交付规则最多修复两次局部几何问题。以返回的 review 为审核回执，'
+                               '只在 status=ok、review.quality_status=passed、review.reviewed_pages=3 且 '
+                               'review.final_sha256 与文件哈希一致时，原样发布返回的 path，不能再改文件或另加备注。'
+                               '这就是宿主原生审核，无需再调用可选的 ppt_review_pptx。审核失败时保留原文件并如实报告。')
             if case == 'meme' and 'image' in supplied:
                 route_path = args.private_profile_root / directory.name / 'providers.json'
                 managed_image = host_platform.IS_WINDOWS and agent == 'codex' and getattr(args, 'managed_models', False)
@@ -1712,7 +1775,7 @@ def main():
         supplied = providers.load(args.providers_config, required=True)
         if urllib.parse.urlsplit(supplied['llm']['base_url']).hostname != '127.0.0.1' or not args.deck_dir:
             raise ValueError('Native CI export requires this turn\'s loopback capability')
-        result = providers.request_json(supplied['llm'], '/ci/ppt-export', {'deck_dir': str(args.deck_dir)}, timeout=260)
+        result = providers.request_json(supplied['llm'], '/ci/ppt-export', {'deck_dir': str(args.deck_dir)}, timeout=1200)
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get('status') == 'ok' else 1
     if args.action in ('config-check', 'provider-image'):
