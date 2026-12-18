@@ -70,6 +70,39 @@ class HostedCliBuildTests(unittest.TestCase):
                 self.assertFalse(list((Path(tmp) / 'bin').iterdir()))
 
 
+class HostedRuntimeTests(unittest.TestCase):
+    def test_only_retryable_gateway_readiness_timeout_can_restart_once(self):
+        error = subprocess.CalledProcessError(1, ['manager', 'up'])
+        timeout = dict(code='RUNTIME_HEALTH_TIMEOUT', operation='up', phase='service-readiness',
+                       service='channel-gateway', retryable=True)
+        for override, outcomes, expected in (
+            ({}, [error, None, None], ['up', 'down', 'up']),
+            ({}, [error, None, error], ['up', 'down', 'up']),
+            ({}, [error, error], ['up', 'down']),
+            ({'retryable': False}, [error], ['up']),
+            ({'service': 'core'}, [error], ['up']),
+            ({'code': 'RUNTIME_UNKNOWN'}, [error], ['up']),
+            (None, [error], ['up']),
+        ):
+            with (self.subTest(override=override, outcomes=outcomes), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(hosted, 'run', side_effect=outcomes) as run,
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                root = Path(tmp)
+                p = SimpleNamespace(runtime=root, manager=root / 'manager', build=root / 'build', logs=root)
+                (root / 'channel-gateway.log').write_text('Gateway unavailable. Cookie: sid=private-marker')
+                if override is not None:
+                    hosted.e2e.write_json(root / 'state/runtime-state.json', {
+                        'overallStatus': 'failed', 'diagnostic': {**timeout, **override}})
+                if outcomes[-1]:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        hosted.start_runtime(p, {})
+                else:
+                    hosted.start_runtime(p, {})
+                self.assertEqual([c.args[0][1] for c in run.call_args_list], expected)
+                self.assertEqual('Gateway unavailable' in output.getvalue(), len(expected) > 1)
+                self.assertNotIn('private-marker', output.getvalue())
+
+
 class HostedOfficeTests(unittest.TestCase):
     def test_archive_replaces_interrupted_or_corrupt_download_before_mounting(self):
         for failure in ('eof', 'checksum', 'both_failed', 'copy_failed'):

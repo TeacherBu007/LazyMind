@@ -22,6 +22,7 @@ import agent_e2e_platform as platform
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKBUDDY_RELEASE = '5.11.4.44121853'
+STARTUP_LOGS = ('chat.log', 'core.log', 'auth-service.log', 'channel-gateway.log', 'process-compose.log')
 # The Intel stable DMG and its archived release build have identical bytes.
 OFFICE_DMG_SHA256 = 'b9d0061af6f447c2aa3a866a11a77d66e56fe1b7cbd7020442ade7a92a3a6f6b'
 OFFICE_DMG_SOURCES = (
@@ -69,6 +70,28 @@ def environment(p, create=False):
     return env
 
 
+def start_runtime(p, env):
+    """Recover one gateway readiness timeout before authentication or Agent execution."""
+    command = [str(p.manager), 'up', *runtime_args(p)]
+    try:
+        run(command, env=env, timeout=2700)
+    except subprocess.CalledProcessError:
+        try:
+            state = json.loads((p.runtime / 'state/runtime-state.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            state = {}
+        detail = state.get('diagnostic') if isinstance(state, dict) else None
+        if not (isinstance(detail, dict) and state.get('overallStatus') == 'failed'
+                and detail.get('operation') == 'up' and detail.get('phase') == 'service-readiness'
+                and detail.get('service') == 'channel-gateway' and detail.get('retryable') is True
+                and detail.get('code') == 'RUNTIME_HEALTH_TIMEOUT'):
+            raise
+        print('::warning::channel-gateway readiness timed out. Retrying disposable startup once.', flush=True)
+        diagnose(p)
+        run([str(p.manager), 'down', *runtime_args(p)], env=env, timeout=180)
+        run(command, env=env, timeout=2700)
+
+
 def start(p):
     p.manager.parent.mkdir(parents=True, exist_ok=True)
     install_font(p)
@@ -90,7 +113,7 @@ def start(p):
         seen = {}
         while not finished.wait(20):
             for path in p.logs.glob('*.log'):
-                if path.name not in ('chat.log', 'core.log', 'auth-service.log', 'process-compose.log'):
+                if path.name not in STARTUP_LOGS or path.is_symlink():
                     continue
                 try:
                     with path.open('rb') as stream:
@@ -107,7 +130,7 @@ def start(p):
     monitor = threading.Thread(target=startup_errors, daemon=True)
     monitor.start()
     try:
-        run([str(p.manager), 'up', *runtime_args(p)], env=env, timeout=2700)
+        start_runtime(p, env)
     finally:
         finished.set()
         monitor.join(timeout=2)
@@ -157,7 +180,7 @@ def stop(p):
 
 def diagnose(p):
     """Expose bounded, redacted startup errors, never the private runtime tree."""
-    for name in ('chat.log', 'core.log', 'auth-service.log', 'process-compose.log'):
+    for name in STARTUP_LOGS:
         path = p.logs / name
         if path.is_symlink() or not path.is_file():
             continue
