@@ -28,7 +28,7 @@
 
 ## 安装与隔离
 
-- Go 1.25.14、Node 22.22.2、pnpm 10.0.0、uv 0.12.10；Python 服务由 LazyMind 源码运行时管理器按其配置安装。
+- 项目使用 Go 1.25.14、Node 22.22.2、pnpm 10.0.0 和 uv 0.12.10。启动源码环境时设置 `GOTOOLCHAIN=auto`，让 Go 为 `process-compose@v1.116.0` 选择所需的 1.26 或更高版本。Python 服务由 LazyMind 源码运行时管理器按其配置安装。
 - Python 的 CI 兼容约束见 `scripts/ci-agent-tools/python-constraints.txt`。UMAP / Numba / llvmlite 使用同时提供 Python 3.11 双平台预编译包的版本，避免无人值守环境临时编译 LLVM；不修改本机私有兼容配置。
 - 前端构建沿用项目 macOS 安装包工作流的 4 GiB Node 堆内存设置，避免 Vite 构建超出默认堆限制。
 - Windows 在启动服务前预编译 Core，避免两核虚拟机的首次 Go 编译超过 Chat 等待 Core 的五分钟窗口。连接器宿主标识通过正常 Go CLI 初始化；账号仍通过正常认证取得。

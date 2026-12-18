@@ -158,6 +158,10 @@ jobs:
           TEST_CASE: ${{ inputs.probe_only && 'ppt' || inputs.case || 'all' }}
         run: python scripts/agent_e2e.py config-check --providers-config scripts/agent_e2e.providers.example.json --case "$TEST_CASE"
       - name: Start a fresh source-built LazyMind and authenticate normally
+        # setup-go v6 exports "local". The runtime installs process-compose
+        # v1.116.0, which needs Go 1.26 even though the project uses 1.25.
+        env:
+          GOTOOLCHAIN: auto
         run: python scripts/agent_e2e_hosted.py start
       - name: Install selected pinned Agent CLIs
         id: agent-clis
