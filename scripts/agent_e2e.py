@@ -43,13 +43,15 @@ STATIC_IMAGE_ROUTE = """WORKFLOW: CREATE_NEW
 REQUIRES: image_generator
 NEXT_STEPS: optimize_prompt,generate_image
 SKIP_STEPS: collect_materials,enhance_image"""
+PAPER_TITLE_INSTRUCTION = ("大纲首行使用正式题名「# 检索增强生成系统的功能测试方法」。"
+                           "正文会沿用该标题，不要在标题里标注“论文大纲”等阶段名。")
 CASES = {
     "ppt": ("ppt-workflow", "使用 PPT 工作流，根据本目录 materials.md 制作3页中文演示文稿。主题为检索增强生成测试，受众为软件测试工程师，科研风格、白底黑字，禁用AI背景图，不联网、不使用模板。最终输出选择原生 PPTX（presentation_output_format=native_pptx），不选择 HTML 工作流分支。必须交付可下载的PPTX，包含目标、方法和结论，不得把HTML预览当成PPTX交付。"),
     "paper": ("paper-writing", "使用论文写作工作流，仅根据本目录 materials.md 写一篇约800字的中文短论文，主题为检索增强生成系统的功能测试方法。"
               "将材料绑定到 research_materials。首次调用 workflow.start 时，在 clarification_values 中传入 paper_writing_scope=new_paper、"
               "研究方向、语言和篇幅。投稿目标和参考文献数量留到工作流提问后由测试用户确认，不要自行推断。"
               "先生成论文大纲，经测试用户确认后生成正文并结束。无需选题、文献搜索、实验、数据分析或同行审稿。"
-              "不得编造文献、实验或数据，明确本文为方法说明。必须保存大纲和正文。"),
+              "不得编造文献、实验或数据，明确本文为方法说明。必须保存大纲和正文。" + PAPER_TITLE_INSTRUCTION),
     "meme": ("image-workflow", "使用 image-workflow 工作流生成一张最简单的白色小猫图片，512×512。主体清晰，不要求特定动作，不添加字幕或其他文字。验收时，生图服务自动附带的 AI 生成类水印不计为文字。只生成一张静态图片，不要视频、GIF或图片合集。不联网搜索。必须真实调用生图能力，并发布可下载的最终图片文件；不能仅发布路径或文字说明后判成功。"),
 }
 # The test user answers only after the real workflow asks for missing fields.
@@ -59,6 +61,10 @@ PAPER_START_ANSWERS = {
     "research_direction": "检索增强生成系统的功能测试方法",
     "paper_language": "zh-CN",
     "word_target": "约800字",
+}
+TEST_REVIEW_STEPS = {
+    "paper": {"write_outline", "write_document"},
+    "meme": {"optimize_prompt", "generate_image"},
 }
 MATERIALS = """# 检索增强生成系统的功能测试方法
 
@@ -106,9 +112,21 @@ def unpack(result):
     return value
 
 
-def safe_diagnostic(text):
+def safe_diagnostic(text, *, structured=False):
+    sensitive = r'(?:token|password|secret|api[_-]?key|authorization|cookie|signature|proxy_session)'
+    if structured:
+        if isinstance(text, dict):
+            return {safe_diagnostic(k): '[REDACTED]' if re.search(sensitive + '$', k, re.I)
+                    else safe_diagnostic(v, structured=True) for k, v in text.items()}
+        if isinstance(text, list):
+            return [safe_diagnostic(v, structured=True) for v in text]
+        if not isinstance(text, str):
+            return text
+    # URLs may grant access via a signed query or path. Cookies and quoted
+    # credentials can contain whitespace, so drop the rest of the affected line.
+    text = re.sub(r'https?:(?:\\?/){2}\S+', '[URL]', str(text), flags=re.I)
+    text = re.sub(r'(?:bearer\s+|' + sensitive + r"""[\\'"]*\s*[:=]).*""", '[REDACTED]', text, flags=re.I)
     text = re.sub(r'\bsk-[A-Za-z0-9_-]{8,}', '[REDACTED]', str(text))
-    text = re.sub(r"(?i)(bearer\s+|(?:token|password|secret|api[_-]?key)[=:]\s*)[^\s,\"}]+", r"\1[REDACTED]", str(text))
     text = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[REDACTED]", text)
     return text[:500]
 
@@ -862,6 +880,8 @@ def trace_events(directory):
 
 def provider_block_reason(turn):
     """Quota exhaustion cannot be repaired by reconnecting an Agent."""
+    if turn.get("dsh_turn_end", {}).get("code") in ("ACCOUNT_QUOTA", "QUOTA"):
+        return "provider_quota_exhausted"
     for item in turn.get('provider_diagnostics', []):
         if (item.get('code') in ('credit_balance_exhausted', 'insufficient_quota', 'billing_hard_limit_reached')
                 or item.get('type') == 'insufficient_quota'):
@@ -960,6 +980,13 @@ class LocalAPI:
         return data
 
 
+def ppt_xml(archive, name):
+    try:
+        return ET.fromstring(archive.read(name))
+    except ET.ParseError as error:
+        raise ValueError(f"Malformed PPTX XML in {name}") from error
+
+
 def validate_file(path, kind, expected_pages=3):
     path = Path(path)
     evidence = {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -968,14 +995,14 @@ def validate_file(path, kind, expected_pages=3):
         with zipfile.ZipFile(path) as archive:
             if archive.testzip() is not None:
                 raise ValueError("Corrupt PPTX archive")
-            presentation = ET.fromstring(archive.read("ppt/presentation.xml"))
+            presentation = ppt_xml(archive, "ppt/presentation.xml")
             ids = presentation.findall(".//{http://schemas.openxmlformats.org/presentationml/2006/main}sldId")
             if len(ids) != expected_pages:
                 raise ValueError("PPTX slide count differs from the request")
             slides = [n for n in archive.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
             if len(slides) != expected_pages:
                 raise ValueError("PPTX slide relationships do not match its parts")
-            text = "".join("".join(ET.fromstring(archive.read(n)).itertext()) for n in slides)
+            text = "".join("".join(ppt_xml(archive, n).itertext()) for n in slides)
             if "检索" not in text or "测试" not in text:
                 raise ValueError("PPTX does not contain the requested topic")
             evidence["slides"] = len(ids)
@@ -994,26 +1021,48 @@ def validate_file(path, kind, expected_pages=3):
             raise ValueError("Paper is empty, too short, or off topic")
         if not re.search(r"(?m)^#{1,3}\s+", text):
             raise ValueError("Paper has no section headings")
+        title = re.search(r"(?m)^#[ \t]+(.+)$", text.lstrip("\ufeff"))
+        if title and re.search(r"[：:]\s*论文大纲\s*$", title[1]):
+            raise ValueError("paper_title_still_labeled_as_outline")
         evidence["characters"] = len(text)
     evidence["visual_or_scientific_quality"] = "not_independently_verified"
     return evidence
 
 
-def collect_artifacts(client, args, session, directory, case):
+def collect_artifacts(client, args, session, directory, case, *, require_image_pair=False):
     metadata = client.call("workflow.artifact.list", session_id=session, metadata_only=True).get("artifacts", [])
     public = [{k: item.get(k) for k in ("artifact_id", "slot", "slot_id", "revision", "validity", "selected")} for item in metadata]
     destination = directory / "artifacts"
     destination.mkdir(exist_ok=True)
-    checks, slots = [], set()
+    checks, slots, image_ids = [], set(), {}
+
+    def verify(path, slot):
+        if case == "paper" and slot == "write_outline_document":
+            if len(path.read_text(encoding="utf-8-sig").strip()) < 50:
+                raise ValueError("Published paper outline is empty or too short")
+        else:
+            checks.append(validate_file(path, case))
+            if require_image_pair:
+                checks[-1]["slot"] = slot
+        slots.add(slot)
+
+    url_prefixes = ("http://", "https://", "/api/", "/uploads/")
     for item in metadata:
         slot = item.get("slot") or item.get("slot_id", "")
         if item.get("deleted") or item.get("selected") is False or item.get("validity") in ("stale", "invalid"):
             continue
         relevant = ((case == "ppt" and slot == "native_pptx") or
                     (case == "paper" and slot in ("write_outline_document", "write_document_document")) or
-                    (case == "meme" and slot in ("generated_image_output",)))
+                    (case == "meme" and (slot == "generated_image_output" or
+                                         (require_image_pair and slot == "generated_base_image"))))
         if not relevant:
             continue
+        if case == "meme" and require_image_pair:
+            if item.get("selected") is not True or item.get("validity") != "effective":
+                continue
+            if slot in image_ids or item["artifact_id"] in image_ids.values():
+                raise ValueError("duplicate_published_static_image")
+            image_ids[slot] = item["artifact_id"]
         response = client.call("workflow.artifact.get", artifact_id=item["artifact_id"],
                                result_directory=str(destination.resolve()))
         # Image responses normally render as MCP image blocks and omit value
@@ -1043,32 +1092,25 @@ def collect_artifacts(client, args, session, directory, case):
             filename = Path(content.get("filename") or content.get("name") or slot).name
             path = destination / (item["artifact_id"] + "-" + filename)
             path.write_bytes(raw)
-            if case != "paper" or slot == "write_document_document":
-                checks.append(validate_file(path, case))
-            elif len(raw.decode("utf-8")) < 50:
-                raise ValueError("Published paper outline is empty")
-            slots.add(slot)
+            verify(path, slot)
             continue
-        if case == "paper":
-            text = content if isinstance(content, str) else (content or {}).get("text", "")
-            if text and not text.startswith(("http:", "https:", "/api/")):
-                path = destination / (slot + ".md")
-                path.write_text(text, encoding='utf-8')
-                if slot == "write_document_document":
-                    checks.append(validate_file(path, case))
-                slots.add(slot)
         descriptors = content if isinstance(content, list) else [content]
         for descriptor in descriptors:
+            if case == "paper":
+                text = descriptor.get("text") if isinstance(descriptor, dict) else descriptor
+                if isinstance(text, str) and text and not text.startswith(url_prefixes):
+                    path = destination / (slot + ".md")
+                    path.write_text(text, encoding='utf-8')
+                    verify(path, slot)
+                    continue
             url = descriptor if isinstance(descriptor, str) else next((descriptor.get(k) for k in
                   ("download_url", "url", "file_url", "path") if descriptor.get(k)), None) if isinstance(descriptor, dict) else None
-            if not url or not url.startswith(("http://", "https://", "/api/", "/uploads/")):
+            if not isinstance(url, str) or not url.startswith(url_prefixes):
                 continue
             suffix = ".pptx" if case == "ppt" else ".md" if case == "paper" else ".png"
             path = destination / (item["artifact_id"] + suffix)
             path.write_bytes(LocalAPI(args).download(url))
-            if case != "paper" or slot == "write_document_document":
-                checks.append(validate_file(path, case))
-            slots.add(slot)
+            verify(path, slot)
     return public, checks, slots
 
 
@@ -1110,7 +1152,7 @@ def answer_paper_start(args, result, directory, commands, pending, previous_coun
     prompt = (f"测试用户已确认本次启动答案 {json.dumps(answers, ensure_ascii=False)}。"
               "把答案合并到上次返回的 clarification_values 中，保留原 workflow_id、revision_id、request_context 和研究材料，"
               "使用新的 idempotency_key 再调用一次 workflow.start。启动成功后直接生成并保存大纲，等待测试用户审核。"
-              "不要检索文献或自行审批。若仍需输入，请停下。")
+              "不要检索文献或自行审批。若仍需输入，请停下。" + PAPER_TITLE_INSTRUCTION)
     assert_connection(args, result["connection_context"])
     command, env = agent_command(result["agent"], directory, args, commands[result["agent"]], session)
     result["paper_answer_fields"] = fields
@@ -1131,6 +1173,22 @@ def answer_paper_start(args, result, directory, commands, pending, previous_coun
     return events
 
 
+def verify_started_session(result, events):
+    """Recheck the entire trace after each CLI turn, including resumes."""
+    result["tools_called"] = sorted({e["tool"] for e in events if e.get("event") == "tool_call"})
+    starts = [e for e in events if e.get("tool") == "workflow.start" and e.get("session_id")]
+    sessions = {e["session_id"] for e in starts}
+    if len(sessions) != 1 or (result.get("session_id") and result["session_id"] not in sessions):
+        result.update(status="failed", reason="expected_one_real_workflow_session")
+        return False
+    if any(e.get("revision_id") != result["revision_id"] or
+           (e.get("workflow_id") and e["workflow_id"] != result.get("workflow_id")) for e in starts):
+        result.update(status="failed", reason="workflow_revision_mismatch")
+        return False
+    result["session_id"] = starts[0]["session_id"]
+    return True
+
+
 def finish_run(args, result, directory, client, commands):
     events = trace_events(directory)
     if result.get("case") == "paper" and (pending := pending_paper_start(events)):
@@ -1139,16 +1197,9 @@ def finish_run(args, result, directory, client, commands):
             events = answer_paper_start(args, result, directory, commands, pending, len(events))
             if events is None:
                 return
-    starts = [e for e in events if e.get("tool") == "workflow.start" and e.get("session_id")]
-    sessions = {e["session_id"] for e in starts}
-    if len(sessions) != 1:
-        result.update(status="failed", reason="expected_one_real_workflow_session")
+    if not verify_started_session(result, events):
         return
-    if any(e.get("revision_id") != result["revision_id"] for e in starts):
-        result.update(status="failed", reason="workflow_revision_mismatch")
-        return
-    session = next(iter(sessions))
-    result["session_id"] = session
+    session = result["session_id"]
     deadline = time.monotonic() + max(0, args.timeout - result.get("connection_probe_seconds", 0)
                                      - sum(t.get("seconds", 0) for t in result["turns"]))
     result.setdefault("review_receipts", [])
@@ -1162,8 +1213,22 @@ def finish_run(args, result, directory, client, commands):
             result.update(status="failed", reason="business_step_failed:" + ",".join(control["automatic_retry_steps"]))
             return True
         if result["continuation"] == "completed" and result["workflow_completed"]:
-            inventory, checks, slots = collect_artifacts(client, args, session, directory, result["case"])
+            managed_image = result["case"] == "meme" and (
+                result.get("image_receipt_required") or getattr(args, "managed_models", False))
+            options = {"require_image_pair": True} if managed_image else {}
+            inventory, checks, slots = collect_artifacts(client, args, session, directory, result["case"], **options)
             result.update(artifacts=inventory, artifact_checks=checks)
+            if managed_image:
+                digests = [digest for turn in result["turns"] for digest in turn.get("image_receipts", [])]
+                if len(digests) != 1:
+                    result.update(status="failed", reason="expected_one_static_image_generation")
+                    return True
+                if (slots != {"generated_base_image", "generated_image_output"} or len(checks) != 2
+                        or any(check["sha256"] != digests[0] for check in checks)):
+                    result.update(status="failed", reason="published_static_image_not_verified")
+                    return True
+                for check in checks:
+                    check["provider_sha256"] = digests[0]
             expected = {"write_outline_document", "write_document_document"} if result["case"] == "paper" else {"native_pptx"} if result["case"] == "ppt" else {"generated_image_output"}
             if checks and expected <= slots:
                 if result.get('ppt_review_required'):
@@ -1187,10 +1252,17 @@ def finish_run(args, result, directory, client, commands):
         return False
 
     previous_version, idle_turns = None, 0
-    for _ in range(args.max_turns + 1):
+    aborted = False
+    while True:
         state = client.call("workflow.state", session_id=session)
         if settle_if_terminal(state):
             return
+        if aborted or time.monotonic() >= deadline:
+            break
+        if result["continuation"] in ("awaiting_executor", "awaiting_assessment", "draining"):
+            # Core owns these transitions. Waiting must not burn host turns.
+            time.sleep(max(0, min(3, deadline - time.monotonic())))
+            continue
         if state.get("state_version") == previous_version:
             idle_turns += 1
         else:
@@ -1208,19 +1280,20 @@ def finish_run(args, result, directory, client, commands):
             if not args.approve_test_reviews or not pending:
                 result.update(status="blocked", reason="test_user_review_required")
                 return
-            api = LocalAPI(args)
-            for review in pending:
-                # Only the run ID observed in this private test's workflow.start
-                # receipt is eligible; version and manifest must match exactly.
-                receipt = api.request("/workflow-sessions/" + urllib.parse.quote(session) + "/control", {
-                    "command_id": "e2e-review-" + review["id"] + "-" + str(review["version"]),
-                    "kind": "confirm_and_continue", "expected_state_version": state["state_version"],
-                    "review_id": review["id"], "review_version": review["version"], "manifest_hash": review["manifest_hash"]})
-                result["review_receipts"].append({"review_id": review["id"], "version": review["version"], "receipt": receipt.get("receipt")})
-                state = client.call("workflow.state", session_id=session)
-                # Approval can finish the run without another Agent turn.
-                if settle_if_terminal(state):
-                    return
+            allowed = TEST_REVIEW_STEPS.get(result.get("case"), ())
+            if any(r.get("session_id") != session or r.get("step_id") not in allowed
+                   or not all(r.get(k) for k in ("id", "version", "manifest_hash")) for r in pending):
+                result.update(status="blocked", reason="unexpected_test_review")
+                return
+            # Re-read state after every approval. A receipt invalidates the previous state version.
+            review = pending[0]
+            receipt = LocalAPI(args).request("/workflow-sessions/" + urllib.parse.quote(session, safe="") + "/control", {
+                "command_id": "e2e-review-" + review["id"] + "-" + str(review["version"]),
+                "kind": "confirm_and_continue", "expected_state_version": state["state_version"],
+                "review_id": review["id"], "review_version": review["version"], "manifest_hash": review["manifest_hash"]})
+            result["review_receipts"].append({"review_id": review["id"], "step_id": review["step_id"],
+                                              "version": review["version"], "receipt": receipt.get("receipt")})
+            continue
         if time.monotonic() >= deadline or len(result["turns"]) >= args.max_turns:
             break
         host_session = next((t["host_session_id"] for t in reversed(result["turns"]) if t.get("host_session_id")), None)
@@ -1237,25 +1310,34 @@ def finish_run(args, result, directory, client, commands):
                   "完成原始请求后发布实际产物并结束。")
         turn = invoke(command, env, prompt, directory, max(1, min(args.timeout, int(deadline - time.monotonic()))))
         result["turns"].append(turn)
+        if result.get("connection_context"):
+            assert_connection(args, result["connection_context"])
+        if not verify_started_session(result, trace_events(directory)):
+            return
         write_json(directory / "result.json", result)
-        if turn["timed_out"] or turn["exit_code"] or turn.get('host_error'):
-            break
+        # A CLI may time out after publishing. Observe the terminal state once
+        # before stopping, but never approve or launch another turn on errors.
+        aborted = turn["timed_out"] or turn["exit_code"] or turn.get('host_error')
     last_turn = result["turns"][-1] if result["turns"] else {}
     provider_reason = provider_block_reason(last_turn)
     reason = provider_reason or ("host_execution_error" if (last_turn.get("exit_code") or last_turn.get('host_error'))
                                 and not last_turn.get("timed_out") else "execution_budget_exhausted")
     result.update(status="blocked" if provider_reason else "failed", reason=reason)
-    client.call("workflow.session.stop", session_id=session, command_id="e2e-budget-stop-" + session)
+    try:
+        client.call("workflow.session.stop", session_id=session, command_id="e2e-budget-stop-" + session)
+    except (RuntimeError, OSError, ValueError) as error:
+        result["stop_error"] = safe_diagnostic(error)
 
 
 def report(args):
     """Keep every attempt; a failed business run cannot become a passing probe."""
     output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
     history = []
     latest = {}
     attempts = []
     for path in output.glob("*/result.json"):
-        value = json.loads(path.read_text(encoding='utf-8'))
+        value = safe_diagnostic(json.loads(path.read_text(encoding='utf-8')), structured=True)
         events = trace_events(path.parent)
         started = value.get("started_at") or next((e["time"] for e in events if e.get("time")), path.stat().st_mtime)
         attempts.append((started, value))
@@ -1267,6 +1349,14 @@ def report(args):
         for previous in value.get("previous_results", []):
             history.append({"agent": value["agent"], "case": value["case"], "scope": scope,
                             "directory": value["directory"], "prior_to_resume": True, **previous})
+    # Only an explicit plan can distinguish a missing case from an unselected one.
+    if getattr(args, "agent", None) and getattr(args, "case", None):
+        scope = "read_only_mcp_connectivity" if getattr(args, "probe", False) else "business_workflow"
+        for agent in AGENTS if args.agent == "all" else [args.agent]:
+            for case in CASES if args.case == "all" else [args.case]:
+                latest.setdefault((agent, case, scope), {
+                    "agent": agent, "case": case, "scope": scope, "status": "not_executed",
+                    "reason": "not_executed（未执行，缺少测试结果）"})
     lines = ["# LazyMind Agent 集成测试", "", "连接探测与真实业务运行分开统计；保留全部失败和重跑记录。", "",
              "| Agent | 用例 | 范围 | 结果 | 原因 |", "|---|---|---|---|---|"]
     suite = ET.Element("testsuite", name="lazymind-agent-e2e")
@@ -1285,19 +1375,22 @@ def report(args):
             evidence["paper_answer_fields"] = value["paper_answer_fields"]
         if value.get('ppt_review_required'):
             evidence['ppt_reviews'] = [r for t in value.get('turns', []) for r in t.get('ppt_reviews', [])]
-        evidence['host_execution'] = [{k: turn.get(k) for k in ('exit_code', 'timed_out', 'host_error', 'seconds')}
+        evidence['host_execution'] = [{k: turn[k] for k in ('exit_code', 'timed_out', 'host_error', 'seconds',
+                                                           'dsh_turn_end') if k in turn}
                                       for turn in value.get('turns', [])]
         ET.SubElement(test, "system-out").text = json.dumps(evidence, ensure_ascii=False)
     suite.set("tests", str(len(latest)))
     suite.set("failures", str(failures))
     suite.set("skipped", str(skipped))
     business = [v for (agent, case, scope), v in latest.items() if scope == "business_workflow"]
-    counts = {status: sum(v["status"] == status for v in business) for status in ("passed", "failed", "blocked", "running")}
-    lines += ["", f"业务矩阵：{counts['passed']} 项通过，{counts['failed']} 项失败，{counts['blocked']} 项阻塞，{counts['running']} 项运行中。"]
+    counts = {status: sum(v["status"] == status for v in business)
+              for status in ("passed", "failed", "blocked", "running", "not_executed")}
+    lines += ["", f"业务测试共 {len(business)} 项，{counts['passed']} 项通过，{counts['failed']} 项失败，"
+              f"{counts['blocked']} 项阻塞，{counts['running']} 项运行中，{counts['not_executed']} 项未执行。"]
     findings = output / "findings.json"
     if findings.is_file():
         lines += ["", "## 本轮已确认的问题", ""]
-        lines += ["- " + finding["description"] for finding in json.loads(findings.read_text(encoding='utf-8'))]
+        lines += ["- " + safe_diagnostic(finding["description"]) for finding in json.loads(findings.read_text(encoding='utf-8'))]
     runtime_record = output / 'hosted-runtime.json'
     if runtime_record.is_file():
         runtime = json.loads(runtime_record.read_text(encoding='utf-8'))
@@ -1305,9 +1398,11 @@ def report(args):
                   f"GitHub 工作流 SHA：`{os.environ.get('GITHUB_WORKFLOW_SHA', 'unknown')}`。"]
         installed = output / 'installed-agents.json'
         if installed.is_file():
-            versions = json.loads(installed.read_text(encoding='utf-8'))['versions']
+            versions = safe_diagnostic(json.loads(installed.read_text(encoding='utf-8'))['versions'], structured=True)
             lines += ['Agent 版本：' + '；'.join(f'{name} `{value}`' for name, value in versions.items()) + '。']
         lines += ['各业务场景的 LazyMind workflow revision 和产物校验见 JUnit system-out 记录。']
+    elif os.environ.get('GITHUB_ACTIONS') == 'true':
+        lines += ['', '缺少托管环境启动记录，无法确认 LazyMind 启动成功。']
     else:
         lines += ['', '本轮使用现有本地 LazyMind 服务；运行中服务的构建版本尚未独立核实。']
     lines += ["",
@@ -1372,11 +1467,35 @@ def ppt_export_callback(directory, env, review=None):
     lock = threading.Lock()
     calls = 0
 
-    def check_pptx(path):
+    def check_pptx(path, notes):
         try:
-            return validate_file(path, 'ppt')
+            check = validate_file(path, 'ppt')
         except (ValueError, zipfile.BadZipFile, KeyError, ET.ParseError):
             raise ValueError('invalid_export_pptx') from None
+        if review:
+            # The pinned PptxGenJS exporter writes slideN and notesSlideN in
+            # lockstep, including a slide number even for an empty notes body.
+            ns = {'p': 'http://schemas.openxmlformats.org/presentationml/2006/main',
+                  'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
+            with zipfile.ZipFile(path) as archive:
+                for i in range(1, 4):
+                    try:
+                        slide = ET.fromstring(archive.read(f'ppt/slides/slide{i}.xml'))
+                    except (KeyError, ET.ParseError):
+                        raise ValueError('invalid_export_pptx') from None
+                    # Auto-number fields aren't editable slide text.
+                    if not any((t.text or '').strip() for t in slide.findall('.//a:r/a:t', ns)):
+                        raise ValueError('export_slide_not_editable')
+                    try:
+                        page = ET.fromstring(archive.read(f'ppt/notesSlides/notesSlide{i}.xml'))
+                    except (KeyError, ET.ParseError):
+                        raise ValueError('export_notes_mismatch') from None
+                    body = ''.join(t.text or '' for shape in page.findall('.//p:sp', ns)
+                                   if shape.find('.//p:ph[@type="body"]', ns) is not None
+                                   for t in shape.findall('.//a:t', ns))
+                    if body.strip() != notes[f'page_{i:03}.notes.txt']:
+                        raise ValueError('export_notes_mismatch')
+        return check
 
     def export(body):
         nonlocal calls
@@ -1408,13 +1527,19 @@ def ppt_export_callback(directory, env, review=None):
             raise ValueError('invalid_three_slide_fixture')
         # PowerShell can write UTF-16, while Chromium's offline loader and the
         # speaker notes reader both explicitly decode the submitted bytes as UTF-8.
+        notes = {}
         for path in files:
             if path.parent == pages and path.name.endswith(('.html', '.notes.txt')) and path.is_file():
                 try:
-                    if '\0' in path.read_text(encoding='utf-8'):
+                    text = path.read_text(encoding='utf-8-sig')
+                    if '\0' in text:
                         raise ValueError('export_fixture_invalid_encoding')
                 except UnicodeDecodeError:
                     raise ValueError('export_fixture_invalid_encoding') from None
+                if path.name.endswith('.notes.txt'):
+                    notes[path.name] = text.strip()
+        if review and any(not notes.get(f'page_{i:03}.notes.txt') for i in range(1, 4)):
+            raise ValueError('export_fixture_missing_notes')
         if not lock.acquire(blocking=False):
             raise ValueError('export_already_running')
         try:
@@ -1433,9 +1558,9 @@ def ppt_export_callback(directory, env, review=None):
                 raise ValueError('node_not_installed')
             tree = host_platform.ProcessTree([node, str(exporter), '--deck-dir', str(deck),
                 '--output', 'presentation.pptx', '--force', '--no-embed-fonts'], cwd=root, env=export_env,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             try:
-                stdout, stderr = tree.process.communicate(timeout=240)
+                stdout, _ = tree.process.communicate(timeout=240)
             except subprocess.TimeoutExpired:
                 tree.stop(force=True)
                 tree.process.communicate(timeout=15)
@@ -1445,13 +1570,16 @@ def ppt_export_callback(directory, env, review=None):
             payload = next((json.loads(line) for line in reversed(stdout.decode('utf-8', errors='replace').splitlines())
                             if line.startswith('{') and line.endswith('}')), {})
             if tree.process.returncode or not payload.get('success') or payload.get('converted') != 3:
-                return {'status': 'failed', 'error': safe_diagnostic(payload.get('error') or payload.get('reason')
-                        or stderr.decode('utf-8', errors='replace') or 'native_ppt_export_failed')}
+                code = ('headless_browser_unavailable' if payload.get('reason') == 'headless_browser_unavailable'
+                        else 'native_ppt_export_failed')
+                return {'status': 'failed', 'error': code}
+            if review and payload.get('rasterFallbacks'):
+                raise ValueError('export_slide_not_editable')
             path = deck / 'presentation.pptx'
-            check = check_pptx(path)
+            check = check_pptx(path, notes)
             if review:
                 receipt = review(path, export_env)
-                check = check_pptx(path)
+                check = check_pptx(path, notes)
                 if not ppt_review.verified(receipt, check['sha256']):
                     return {'status': 'failed', 'error': 'final_pptx_review_not_passed',
                             'fallback_path': str(path), 'review': receipt}
@@ -1470,8 +1598,8 @@ def invoke(command, env, prompt, directory, timeout):
         context = json.loads(context_file.read_text(encoding='utf-8')) if context_file.is_file() else {}
         native_export = (context.get('mode') == 'business' and context.get('workflow_id') == 'ppt-workflow'
                          and env.get('LAZYMIND_CI_MANAGED_AGENT'))
-        static_image = (host_platform.IS_WINDOWS and env.get('LAZYMIND_CI_MANAGED_AGENT') == 'codex'
-                        and context.get('mode') == 'business' and context.get('workflow_id') == 'image-workflow')
+        static_image = (env.get('LAZYMIND_CI_MANAGED_AGENT') in AGENTS and context.get('mode') == 'business'
+                        and context.get('workflow_id') == 'image-workflow' and context.get('case') in (None, 'meme'))
         with providers.ModelProxy(supplied, static_image=static_image) as proxy:
             receipts = []
             if native_export:
@@ -1506,14 +1634,37 @@ def invoke(command, env, prompt, directory, timeout):
             result = invoke_process(command, child_env, prompt, directory, timeout)
             if receipts:
                 result['ppt_reviews'] = receipts
+            if static_image:
+                result['image_receipts'] = proxy.image_receipts
             result['provider_diagnostics'] = proxy.diagnostics[-8:]
             return result
     return invoke_process(command, env, prompt, directory, timeout)
 
 
+def dsh_turn_end(reason):
+    """DSH 0.2.1-rc.2 exits based on the last turn_end, not the final text."""
+    kinds = ("completed", "aborted", "blocked", "error", "max-tokens", "interrupted", "forked")
+    kind = reason.get("kind") if isinstance(reason, dict) else None
+    outcome = {"kind": kind if kind in kinds else "unknown"}
+    if kind == "error" and isinstance(reason.get("error"), dict):
+        # Error messages, request IDs and plugin-defined codes may contain private data.
+        error = reason["error"]
+        codes = ("ACCOUNT_QUOTA", "QUOTA", "RATE_LIMIT", "TIMEOUT", "SERVER", "TRANSPORT",
+                 "EMPTY_RESPONSE", "CONTEXT_WINDOW_EXCEEDED", "IMAGE_OFFLOAD_REQUIRED",
+                 "INVALID_CREDENTIAL", "INVALID_REPLAY_STATE", "ABORTED", "MISSING_CREDENTIAL",
+                 "AUTH", "NO_ADAPTER", "UNKNOWN_MODEL", "PI_AI_ERROR", "INVALID_REQUEST",
+                 "UNSUPPORTED_CONTENT", "STREAM_CLOSED", "INVALID_CONFIG")
+        outcome["code"] = error["code"] if error.get("code") in codes else "UNKNOWN"
+        if type(error.get("status")) is int and 100 <= error["status"] <= 599:
+            outcome["status"] = error["status"]
+    return outcome
+
+
 def invoke_process(command, env, prompt, directory, timeout):
     """Bound process lifetime, discard reasoning, retain only event type/session IDs."""
     started = time.monotonic()
+    event_offset = len(trace_events(directory))
+    turn_end = None
     tree = host_platform.ProcessTree(command, cwd=directory, env=env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     process = tree.process
@@ -1557,12 +1708,14 @@ def invoke_process(command, env, prompt, directory, timeout):
         return safe_diagnostic(text)
 
     def consume(raw):
-        nonlocal session, host_error, last_message
+        nonlocal session, host_error, last_message, turn_end
         line = raw.decode("utf-8", errors="replace")
         try:
             event = json.loads(line)
             kind = event.get("type", event.get("event", "unknown"))
             event_types[str(kind)] = event_types.get(str(kind), 0) + 1
+            if kind == "status" and event.get("phase") == "turn_end":
+                turn_end = dsh_turn_end(event.get("reason"))
             session = event.get("thread_id") or event.get("session_id") or event.get("sessionId") or session
             item = event.get("item", {})
             if isinstance(item, dict) and item.get("type") == "agent_message":
@@ -1642,16 +1795,22 @@ def invoke_process(command, env, prompt, directory, timeout):
     if input_errors and not timed_out:
         diagnostics.extend(input_errors)
         host_error = True
-    return {"exit_code": process.returncode, "timed_out": timed_out,
-            "host_session_id": session, "event_types": event_types,
-            "host_error": host_error, "diagnostics": diagnostics, "last_message": last_message,
-            "seconds": round(time.monotonic() - started, 2)}
+    result = {"exit_code": process.returncode, "timed_out": timed_out,
+              "host_session_id": session, "event_types": event_types,
+              "host_error": host_error, "diagnostics": diagnostics, "last_message": last_message,
+              "seconds": round(time.monotonic() - started, 2)}
+    if turn_end:
+        result["dsh_turn_end"] = turn_end
+    if process.returncode or host_error or timed_out:
+        # Later turns can otherwise push this failure out of the last 40 events.
+        result["failed_turn_mcp"] = trace_events(directory)[event_offset:][-8:]
+    return result
 
 
 def failure_diagnostics(result, directory):
     """Publish only bounded summaries; never raw events, tool inputs or profiles."""
     fields = ("exit_code", "timed_out", "host_error", "seconds", "event_types", "diagnostics", "last_message",
-              "provider_diagnostics", "ppt_reviews")
+              "provider_diagnostics", "ppt_reviews", "dsh_turn_end", "failed_turn_mcp")
     details = {"agent": result["agent"], "case": result["case"], "reason": result.get("reason"),
                "turns": [{k: turn.get(k) for k in fields} for turn in result.get("turns", [])],
                "connection_attempts": [{"status": attempt["status"],
@@ -1663,6 +1822,7 @@ def failure_diagnostics(result, directory):
         state = json.loads(state_path.read_text(encoding='utf-8'))
         control = state.get('control', {})
         details['workflow'] = {k: control.get(k) for k in ('continuation', 'automatic_retry_steps')}
+    details = safe_diagnostic(details, structured=True)
     write_json(directory / 'failure-diagnostics.json', details)
     print('Failure diagnostic: ' + json.dumps(details, ensure_ascii=False), flush=True)
 
@@ -1724,7 +1884,9 @@ def run_case(args, agent, case, commands):
             prompt += ("\n本次白猫图从文字生成。请在 analyze_subject 步骤将以下四行作为 output.value "
                        "内联文本发布到 workflow_routing，和 subject_analysis 分开保存。\n" + STATIC_IMAGE_ROUTE)
         if agent == "deepseek-harness" and case == "meme":
-            prompt += ("\n当前DSH模型只支持文本输入。不要调用read_image或把图片加入模型上下文，"
+            prompt += ("\n主体分析只需简短文字，先发布 subject_analysis 和上面指定的 workflow_routing，"
+                       "再按契约完成分析和提示词优化，遇到审核就停下。恢复时核对本次已发布的内容，避免重复调用。"
+                       "当前DSH模型只支持文本输入。不要调用read_image或把图片加入模型上下文，"
                        "这会导致模型API拒绝整个后续会话。使用实际图片生成工具和宿主文件处理能力；"
                        "通过文件解码检查尺寸与帧数。结构检查不证明图片主体、背景等视觉质量，"
                        "不要声称自己已经目视检查。生成工具若返回1024方图，可在宿主等比例缩为请求的512方图，"
@@ -1745,7 +1907,8 @@ def run_case(args, agent, case, commands):
                            '\n若服务返回输入校验错误和 hint，在当前步骤按提示纠正后再提交，不能绕过该服务。'
                            '成功后通过 output.local_path、output.content_type=file 发布实际文件到 native_pptx，再完成工作流步骤。')
                 if result['ppt_review_required']:
-                    prompt += ('\n上述辅助命令同时承担宿主最终视觉审核。执行时给足 1200 秒，等待同一进程返回。'
+                    prompt += ('\n每页都要有可编辑的标题或正文和非空讲稿。正文用普通 HTML 文本元素，避免 CSS 伪元素或整页截图。'
+                               '上述辅助命令同时承担宿主最终视觉审核。执行时给足 1200 秒，等待同一进程返回。'
                                '它用 LibreOffice 渲染最终 PPTX 的每一页，由本轮配置的模型检查真实像素，'
                                '并按交付规则最多修复两次局部几何问题。以返回的 review 为审核回执，'
                                '只在 status=ok、review.quality_status=passed、review.reviewed_pages=3 且 '
@@ -1753,12 +1916,14 @@ def run_case(args, agent, case, commands):
                                '这就是宿主原生审核，无需再调用可选的 ppt_review_pptx。审核失败时保留原文件并如实报告。')
             if case == 'meme' and 'image' in supplied:
                 route_path = args.private_profile_root / directory.name / 'providers.json'
-                managed_image = host_platform.IS_WINDOWS and agent == 'codex' and getattr(args, 'managed_models', False)
+                managed_image = getattr(args, 'managed_models', False) and not args.probe
+                if managed_image:
+                    result['image_receipt_required'] = True
                 route = ['--managed-models'] if managed_image else ['--providers-config', str(route_path)]
                 helper = host_platform.shell_command([sys.executable, str(SCRIPT), 'provider-image', *route,
                                      '--image-output', str(directory / 'generated-base.png'), '--image-prompt', '<本步骤的无文字英文生图提示词>'])
                 wait_hint = ('使用 PowerShell 在沙箱内执行，命令超时设置为 300000 毫秒。若命令仍在执行，等待同一进程返回。'
-                             if managed_image else '')
+                             if managed_image and host_platform.IS_WINDOWS and agent == 'codex' else '')
                 prompt += ('\n本次 CI 使用已验证的独立生图服务。generate_image 步骤通过宿主终端执行以下可信辅助程序发起真实生图：\n'
                            + helper + '\n' + wait_hint + '不要使用 Agent 默认生图工具或替代模型，不要读取配置内容或环境变量。'
                            '在本次测试目录内执行一次，辅助程序通过本轮代理返回真实512方图路径和哈希。将同一个真实文件发布到 generated_base_image 和 generated_image_output。'
@@ -1831,8 +1996,8 @@ def main():
     parser.add_argument('--image-output', type=Path)
     parser.add_argument('--image-prompt')
     parser.add_argument('--deck-dir', type=Path)
-    parser.add_argument("--agent", choices=(*AGENTS, "all"), default="all")
-    parser.add_argument("--case", choices=(*CASES, "all"), default="all")
+    parser.add_argument("--agent", choices=(*AGENTS, "all"))
+    parser.add_argument("--case", choices=(*CASES, "all"))
     parser.add_argument("--timeout", type=int, default=1200)
     parser.add_argument("--probe", action="store_true", help="Only test actual agent MCP reads")
     parser.add_argument("--dsh-profile", default="lazymind-ci")
@@ -1841,6 +2006,10 @@ def main():
     parser.add_argument("--max-turns", type=int, default=12)
     parser.add_argument("--result", help="Saved test result for resume; must be under --output")
     args = parser.parse_args()
+    if args.action == "report":
+        return report(args)
+    args.agent = args.agent or "all"
+    args.case = args.case or "all"
     args.home = args.home.expanduser().resolve()
     args.providers_config = args.providers_config.expanduser().resolve()
     args.private_profile_root = args.private_profile_root.expanduser().resolve()
@@ -1891,8 +2060,6 @@ def main():
         if args.dsh_profile in ("web", "desktop", "headless"):
             parser.error("Setup requires a dedicated test profile")
         return setup_dsh(args)
-    if args.action == "report":
-        return report(args)
     if args.action == "resume":
         return resume_case(args)
     commands = discover()

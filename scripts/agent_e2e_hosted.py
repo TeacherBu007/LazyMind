@@ -10,6 +10,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -21,6 +22,12 @@ import agent_e2e_platform as platform
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKBUDDY_RELEASE = '5.11.4.44121853'
+# The Intel stable DMG and its archived release build have identical bytes.
+OFFICE_DMG_SHA256 = 'b9d0061af6f447c2aa3a866a11a77d66e56fe1b7cbd7020442ade7a92a3a6f6b'
+OFFICE_DMG_SOURCES = (
+    ('https://download.documentfoundation.org/libreoffice/stable/26.8.3/mac/x86_64/LibreOffice_26.8.3_MacOS_x86-64.dmg', 300),
+    ('https://downloadarchive.documentfoundation.org/libreoffice/old/26.8.3.1/mac/x86_64/LibreOffice_26.8.3.1_MacOS_x86-64.dmg', 600),
+)
 
 
 def run(command, *, cwd=ROOT, env=None, timeout=1800):
@@ -150,12 +157,21 @@ def stop(p):
 
 def diagnose(p):
     """Expose bounded, redacted startup errors, never the private runtime tree."""
-    for path in sorted(set(p.logs.glob('*.log')) | set(p.runtime.rglob('*.log'))):
-        if path.is_file():
-            lines = path.read_text(encoding='utf-8', errors='replace').splitlines()[-15:]
-            print(path.name, flush=True)
-            for line in lines:
-                print(e2e.safe_diagnostic(line), flush=True)
+    for name in ('chat.log', 'core.log', 'auth-service.log', 'process-compose.log'):
+        path = p.logs / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            with path.open('rb') as stream:
+                offset = max(0, path.stat().st_size - 16384)
+                stream.seek(offset)
+                lines = stream.read(16384).decode('utf-8', errors='replace').splitlines()
+        except OSError:
+            continue
+        print(name, flush=True)
+        # The first fragment of a truncated header may not include its key.
+        for line in lines[bool(offset):][-15:]:
+            print(e2e.safe_diagnostic(line), flush=True)
 
 
 def install_font(p):
@@ -415,11 +431,70 @@ def install_agents(p, agent='all'):
             stream.write(f'{key}={value}\n')
 
 
+def install_office_intel(root):
+    app = root / 'LibreOffice.app'
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        dmg = Path(tmp) / 'office.dmg'
+        mount = Path(tmp) / 'volume'
+        mount.mkdir()
+        for url, seconds in OFFICE_DMG_SOURCES:
+            print('Downloading ' + url, flush=True)
+            try:
+                subprocess.run(['curl', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
+                                '--connect-timeout', '20', '--max-time', str(seconds),
+                                '--speed-limit', '32768', '--speed-time', '45', '-o', dmg, url],
+                               check=True, timeout=seconds + 10)
+                with dmg.open('rb') as stream:
+                    if hashlib.file_digest(stream, 'sha256').hexdigest() == OFFICE_DMG_SHA256:
+                        break
+                print('::warning::LibreOffice DMG checksum mismatch', flush=True)
+            except subprocess.SubprocessError as error:
+                print(f'::warning::LibreOffice download failed ({error})', flush=True)
+            dmg.unlink(missing_ok=True)
+        else:
+            raise RuntimeError('Neither official source supplied the verified Intel LibreOffice DMG')
+        subprocess.run(['hdiutil', 'attach', '-readonly', '-nobrowse', '-noautoopen',
+                        '-mountpoint', mount, '-quiet', dmg], check=True, timeout=90)
+        try:
+            subprocess.run(['ditto', mount / app.name, app], check=True, timeout=180)
+        finally:
+            subprocess.run(['hdiutil', 'detach', mount, '-quiet'], check=True, timeout=30)
+    return app / 'Contents/MacOS/soffice'
+
+
+def prepare_ppt_review(p):
+    # Keep the interpreter symlink intact so it finds the algorithm venv.
+    deps = p.build / 'deps/python'
+    if platform.IS_WINDOWS:
+        python = deps / 'windows-amd64/algorithm/Scripts/python.exe'
+        office = Path(os.environ['ProgramFiles']) / 'LibreOffice/program/soffice.com'
+    else:
+        python = deps / 'darwin-amd64/algorithm/bin/python'
+        office = Path('/Applications/LibreOffice.app/Contents/MacOS/soffice')
+    subprocess.run([python, '-c', 'import fitz, pptx'], check=True, timeout=60)
+    if not office.is_file():
+        existing = shutil.which('soffice') or shutil.which('libreoffice')
+        if existing:
+            office = Path(existing).resolve(strict=True)
+        elif platform.IS_WINDOWS:
+            subprocess.run(['choco', 'install', 'libreoffice-fresh', '-y', '--no-progress'], check=True, timeout=900)
+        else:
+            office = install_office_intel(p.root)
+    version = subprocess.check_output([office, '--version'], text=True, timeout=120).strip()
+    if not version.startswith('LibreOffice '):
+        raise RuntimeError(f'Unexpected LibreOffice version from {office}: {version!r}')
+    print(f'{office}: {version}')
+    with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+        env.write(f'LAZYMIND_LIBREOFFICE_PATH={office}\n')
+        env.write(f'LAZYMIND_CI_PPT_PYTHON={python}\n')
+
+
 def main():
     if os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         raise SystemExit('This bootstrap runs only on a disposable GitHub Actions VM.')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('start', 'stop', 'diagnose', 'install-agents', 'verify-workbuddy-desktop'))
+    parser.add_argument('action', choices=('start', 'stop', 'diagnose', 'install-agents',
+                                          'prepare-ppt-review', 'verify-workbuddy-desktop'))
     parser.add_argument('--agent', choices=('all', *e2e.AGENTS), default='all', help='Agent CLI to install')
     parser.add_argument('--root', type=Path, default=Path(os.environ['RUNNER_TEMP']) / 'lazymind-hosted')
     args = parser.parse_args()
@@ -434,6 +509,7 @@ def main():
         install_agents(p, args.agent)
     else:
         {'start': start, 'stop': stop, 'diagnose': diagnose,
+         'prepare-ppt-review': prepare_ppt_review,
          'verify-workbuddy-desktop': verify_workbuddy_desktop}[args.action](p)
 
 

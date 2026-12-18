@@ -1,5 +1,6 @@
 """Verify hosted Agent installation and sandbox setup."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -67,6 +68,47 @@ class HostedCliBuildTests(unittest.TestCase):
                 self.assertEqual(sleep.call_args_list, delays)
                 self.assertNotIn('private-fixture', output.getvalue() + errors.getvalue())
                 self.assertFalse(list((Path(tmp) / 'bin').iterdir()))
+
+
+class HostedOfficeTests(unittest.TestCase):
+    def test_archive_replaces_interrupted_or_corrupt_download_before_mounting(self):
+        for failure in ('eof', 'checksum', 'both_failed', 'copy_failed'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                calls = []
+
+                def execute(command, **kwargs):
+                    calls.append(command[0])
+                    self.assertGreater(kwargs['timeout'], 0)
+                    if command[0] == 'curl':
+                        output = command[command.index('-o') + 1]
+                        self.assertFalse(output.exists())
+                        self.assertEqual(command[-1], hosted.OFFICE_DMG_SOURCES[len(calls) - 1][0])
+                        if len(calls) == 1 or failure == 'both_failed':
+                            output.write_bytes(b'partial')
+                            if failure == 'eof':
+                                raise subprocess.CalledProcessError(56, command)
+                        else:
+                            output.write_bytes(b'good')
+                    elif command[:2] == ['hdiutil', 'attach']:
+                        self.assertEqual(command[-1].read_bytes(), b'good')
+                    elif command[0] == 'ditto' and failure == 'copy_failed':
+                        raise subprocess.CalledProcessError(1, command)
+
+                with (patch.object(hosted, 'OFFICE_DMG_SHA256', hashlib.sha256(b'good').hexdigest()),
+                      patch.object(subprocess, 'run', side_effect=execute),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    if failure == 'both_failed':
+                        with self.assertRaisesRegex(RuntimeError, 'Neither official'):
+                            hosted.install_office_intel(root)
+                        self.assertEqual(calls, ['curl', 'curl'])
+                        continue
+                    if failure == 'copy_failed':
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            hosted.install_office_intel(root)
+                    else:
+                        self.assertEqual(hosted.install_office_intel(root), root / 'LibreOffice.app/Contents/MacOS/soffice')
+                    self.assertEqual(calls, ['curl', 'curl', 'hdiutil', 'ditto', 'hdiutil'])
 
 
 class HostedAgentInstallTests(unittest.TestCase):

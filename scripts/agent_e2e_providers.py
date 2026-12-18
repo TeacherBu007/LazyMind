@@ -160,6 +160,9 @@ PPT_EXPORT_HINTS = {
     'export_fixture_unsupported_file': '请将脚本和临时文件移出 deck，将样式内联到 HTML。',
     'invalid_three_slide_fixture': 'deck/pages 下的 HTML 必须恰好为 page_001.html、page_002.html、page_003.html。',
     'export_fixture_invalid_encoding': '请将页面和讲稿保存为 UTF-8。',
+    'export_fixture_missing_notes': '请为三页分别补齐非空的 page_001.notes.txt、page_002.notes.txt、page_003.notes.txt。',
+    'export_notes_mismatch': '导出的讲稿缺失或与原文不一致。请核对每页对应的 UTF-8 讲稿并重新导出。',
+    'export_slide_not_editable': '有页面被转为整页截图或缺少可编辑文字。请用普通 HTML 文本元素写每页的标题或正文，避免 CSS 伪元素。',
     'invalid_export_pptx': '请检查导出的三页是否完整，正文应包含可编辑的“检索”和“测试”文字。',
 }
 PPT_EXPORT_STATUS = {
@@ -178,6 +181,7 @@ class ModelProxy:
         self.token = secrets.token_urlsafe(32)
         self.config = config
         self.diagnostics = []
+        self.image_receipts = []
         self.ppt_export = ppt_export
         owner = self
         class Handler(BaseHTTPRequestHandler):
@@ -215,6 +219,8 @@ class ModelProxy:
                 except ImageFailure as error:
                     self.reject(502, error.code, route)
                     return
+                # The parent records the actual returned PNG, never a hash claimed by the Agent.
+                owner.image_receipts.append(hashlib.sha256(png).hexdigest())
                 self.reply(200, {**metadata, 'png': base64.b64encode(png).decode('ascii')})
 
             def do_POST(self):
@@ -244,6 +250,14 @@ class ModelProxy:
                             code = 'ci_ppt_export_failed'
                         self.reject(PPT_EXPORT_STATUS[code], code, route)
                     else:
+                        # An export can fail even when the HTTP request succeeded.
+                        if result.get('status') == 'failed':
+                            code = result.get('error')
+                            if code not in ('native_ppt_export_timeout', 'headless_browser_unavailable',
+                                            'final_pptx_review_not_passed'):
+                                code = 'native_ppt_export_failed'
+                            owner.diagnostics.append({'status': 200, 'route': route, 'code': code})
+                            result = {**result, 'error': code}
                         self.reply(200, result)
                     return
                 name = 'image' if route == '/images/generations' else 'llm'
@@ -433,7 +447,7 @@ def generate_image(config, prompt, output, size=512):
 
 
 def proxy_image(prompt, output):
-    """Windows sandbox client. Only an in-memory PNG crosses the boundary."""
+    """Managed image client. Only an in-memory PNG crosses the boundary."""
     output = image_output(output)
     base = os.environ.get('LAZYMIND_CI_IMAGE_BASE_URL', '')
     token = os.environ.get('LAZYMIND_CI_PROXY_SESSION')

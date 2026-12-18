@@ -23,6 +23,32 @@ def passed(digest):
             'cost': {'model_requests': 1}}
 
 
+def write_test_pages(root):
+    pages = root / 'deck/pages'
+    pages.mkdir(parents=True)
+    for i in range(1, 4):
+        (pages / f'page_{i:03}.html').write_text('page')
+        (pages / f'page_{i:03}.notes.txt').write_text(f'讲稿 {i}', encoding='utf-8')
+    return root / 'deck/presentation.pptx'
+
+
+def write_test_deck(target, *, empty_page=None, empty_notes=None):
+    ns = ('xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+          'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"')
+    with zipfile.ZipFile(target, 'w') as archive:
+        ids = ''.join(f'<p:sldId id="{i}"/>' for i in range(1, 4))
+        archive.writestr('ppt/presentation.xml', f'<p:presentation {ns}>{ids}</p:presentation>')
+        for i in range(1, 4):
+            text = '' if empty_page == i else '检索增强生成测试'
+            notes = '' if empty_notes == i else f'讲稿 {i}'
+            archive.writestr(f'ppt/slides/slide{i}.xml',
+                f'<p:sld {ns}><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r>'
+                f'<a:fld type="slidenum"><a:t>{i}</a:t></a:fld></a:p></p:txBody></p:sp></p:sld>')
+            archive.writestr(f'ppt/notesSlides/notesSlide{i}.xml', f'<p:notes {ns}>'
+                f'<p:sp><p:ph type="body"/><p:txBody><a:t>{notes}</a:t></p:txBody></p:sp>'
+                f'<p:sp><p:ph type="sldNum"/><p:txBody><a:t>{i}</a:t></p:txBody></p:sp></p:notes>')
+
+
 class FinalPptxReviewTests(unittest.TestCase):
     def test_export_helper_corrects_rejected_inputs_then_uses_the_case_deck_and_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -55,12 +81,7 @@ class FinalPptxReviewTests(unittest.TestCase):
                 self.assertEqual(proxy.diagnostics[-1], {'route': '/ci/ppt-export', 'code': code, 'status': 400})
 
             def render(timeout):
-                with zipfile.ZipFile(target, 'w') as archive:
-                    ids = ''.join(f'<p:sldId id="{i}"/>' for i in range(1, 4))
-                    archive.writestr('ppt/presentation.xml',
-                        f'<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">{ids}</p:presentation>')
-                    for i in range(1, 4):
-                        archive.writestr(f'ppt/slides/slide{i}.xml', '<slide>检索增强生成测试</slide>')
+                write_test_deck(target)
                 return b'{"success":true,"converted":3}', b''
 
             export = runner.ppt_export_callback(case, {}, lambda path, env: passed(hashlib.sha256(path.read_bytes()).hexdigest()))
@@ -78,7 +99,12 @@ class FinalPptxReviewTests(unittest.TestCase):
                 notes = pages / 'page_001.notes.txt'
                 notes.write_text('讲稿', encoding='utf-16')
                 rejected('deck', 'export_fixture_invalid_encoding')
-                notes.write_text('讲稿', encoding='utf-8')
+                notes.write_text('讲稿 1\r\n', encoding='utf-8-sig')
+                rejected('deck', 'export_fixture_missing_notes')
+                (pages / 'page_002.notes.txt').write_text('讲稿 2', encoding='utf-8')
+                (pages / 'page_003.notes.txt').write_text('  ', encoding='utf-8')
+                rejected('deck', 'export_fixture_missing_notes')
+                (pages / 'page_003.notes.txt').write_text('讲稿 3', encoding='utf-8')
                 tree.assert_not_called()
                 tree.return_value.process.returncode = 0
                 tree.return_value.process.communicate.side_effect = render
@@ -89,6 +115,50 @@ class FinalPptxReviewTests(unittest.TestCase):
                     self.assertTrue(review.verified(result['review'], hashlib.sha256(target.read_bytes()).hexdigest()))
                     self.assertIn(str(deck), tree.call_args.args[0])
                     self.assertEqual(tree.call_args.kwargs['env'], {'LAZYMIND_PPT_EXTERNAL_OFFLINE': '1'})
+
+    def test_hosted_export_rejects_raster_slides_missing_text_and_number_only_notes_before_review(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(runner.shutil, 'which', return_value='node'),
+              patch.object(runner.host_platform, 'ProcessTree') as tree):
+            root = Path(tmp)
+            target = write_test_pages(root)
+            export = runner.ppt_export_callback(root, {}, lambda *_: self.fail('invalid export reached review'))
+            tree.return_value.process.returncode = 0
+            with runner.providers.ModelProxy({}, ppt_export=export) as proxy:
+                row = {'base_url': proxy.base_url, 'api_key': proxy.token}
+                for options, raster, code in (({}, 1, 'export_slide_not_editable'),
+                                              ({'empty_page': 2}, 0, 'export_slide_not_editable'),
+                                              ({'empty_notes': 3}, 0, 'export_notes_mismatch')):
+                    write_test_deck(target, **options)
+                    payload = {'success': True, 'converted': 3, 'rasterFallbacks': raster}
+                    tree.return_value.process.communicate.return_value = json.dumps(payload).encode(), b''
+                    result = runner.providers.proxy_ppt_export(row, 'deck')
+                    self.assertEqual(result['error'], code)
+                    self.assertTrue(result['hint'])
+            # Non-hosted exports retain their existing optional notes policy.
+            (root / 'deck/pages/page_002.notes.txt').unlink()
+            self.assertEqual(runner.ppt_export_callback(root, {})({'deck_dir': 'deck'})['status'], 'ok')
+
+    def test_export_business_failures_keep_safe_diagnostics_and_review_receipt(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(runner.shutil, 'which', return_value='node'),
+              patch.object(runner.host_platform, 'ProcessTree') as tree):
+            root = Path(tmp)
+            write_test_deck(write_test_pages(root))
+            receipt = {'quality_status': 'needs_revision'}
+            tree.return_value.process.returncode = 0
+            tree.return_value.process.communicate.side_effect = [
+                (b'{"error":"private-fixture"}', b'private-stderr'),
+                subprocess.TimeoutExpired('node', 240), (b'', b''),
+                (b'{"success":true,"converted":3}', b'')]
+            export = runner.ppt_export_callback(root, {}, lambda *_: receipt)
+            with runner.providers.ModelProxy({}, ppt_export=export) as proxy:
+                row = {'base_url': proxy.base_url, 'api_key': proxy.token}
+                for code in ('native_ppt_export_failed', 'native_ppt_export_timeout', 'final_pptx_review_not_passed'):
+                    result = runner.providers.proxy_ppt_export(row, 'deck')
+                    self.assertEqual((result['status'], result['error']), ('failed', code))
+                    self.assertEqual(proxy.diagnostics[-1], {'route': '/ci/ppt-export', 'status': 200, 'code': code})
+                    self.assertNotIn('private-', json.dumps(result))
+                self.assertEqual(result['review'], receipt)
+                self.assertTrue(Path(result['fallback_path']).is_file())
 
     def test_review_sends_each_rendered_page_to_the_configured_model(self):
         with tempfile.TemporaryDirectory() as tmp:

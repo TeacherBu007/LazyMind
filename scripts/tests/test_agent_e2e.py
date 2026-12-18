@@ -675,6 +675,70 @@ for line in sys.stdin:
                 self.assertEqual((result['status'], result['reason']), (status, reason))
 
 
+class WorkflowControlTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.trace = self.root / "mcp.jsonl"
+        self.start = {"tool": "workflow.start", "session_id": "run", "revision_id": "rev"}
+        self.trace.write_text(json.dumps(self.start) + "\n")
+        self.args = SimpleNamespace(timeout=30, max_turns=3, approve_test_reviews=True,
+                                    home=self.root, server="http://localhost:8090")
+        self.result = {"case": "paper", "agent": "codex", "revision_id": "rev",
+                       "turns": [{"host_session_id": "host", "exit_code": 0}]}
+        self.done = {"control": {"continuation": "completed"}, "projection": {"completed": True}}
+
+    def run_states(self, states, resume=None):
+        def call(tool, **kwargs):
+            self.assertEqual(tool, "workflow.state")
+            return next(states)
+
+        states = iter(states)
+        with (patch.object(runner, "agent_command", return_value=(["fixture"], {})),
+              patch.object(runner, "invoke", side_effect=resume or AssertionError("unexpected host turn")),
+              patch.object(runner, "collect_artifacts", return_value=(
+                  [], [{"characters": 900}], {"write_outline_document", "write_document_document"}))):
+            runner.finish_run(self.args, self.result, self.root, SimpleNamespace(call=call), {"codex": ["cli"]})
+
+    def test_rejects_the_whole_review_batch_if_any_checkpoint_is_out_of_scope(self):
+        review = {"status": "pending", "step_id": "write_outline", "session_id": "run",
+                  "version": 1, "manifest_hash": "manifest", "id": "a"}
+        for unexpected in ({"step_id": "peer_review"}, {"session_id": "another"}, {"manifest_hash": ""}):
+            with self.subTest(unexpected=unexpected), patch.object(runner.LocalAPI, "request") as request:
+                self.run_states([{"control": {"continuation": "awaiting_user",
+                                             "reviews": [review, {**review, "id": "b", **unexpected}]}}])
+                self.assertEqual(self.result["reason"], "unexpected_test_review")
+                request.assert_not_called()
+
+    def test_native_wait_states_need_no_cli_turns(self):
+        states = [{"state_version": 2, "control": {"continuation": status}}
+                  for status in ("awaiting_executor", "awaiting_assessment", "draining")]
+        with patch.object(runner.time, "sleep") as sleep:
+            self.run_states([*states, self.done])
+            self.assertEqual(sleep.call_count, 3)
+            self.assertEqual(self.result["status"], "passed")
+
+    def test_resumed_turn_cannot_replace_the_session_or_revision(self):
+        for change, expected in (({"session_id": "new"}, "expected_one_real_workflow_session"),
+                                 ({"revision_id": "old"}, "workflow_revision_mismatch")):
+            def resume(*args):
+                self.trace.write_text(json.dumps(self.start) + "\n" + json.dumps({**self.start, **change}))
+                return {"exit_code": 0, "timed_out": False}
+            with self.subTest(change=change):
+                self.trace.write_text(json.dumps(self.start) + "\n")
+                self.result["turns"] = self.result["turns"][:1]
+                self.run_states([{"control": {"continuation": "continue"}}], resume)
+                self.assertEqual(self.result["reason"], expected)
+
+    def test_timed_out_resume_checks_for_published_work_before_stopping(self):
+        self.run_states([{"control": {"continuation": "continue"}}, self.done],
+                        lambda *args: {"exit_code": 1, "timed_out": True})
+        self.assertTrue(self.result["business_artifacts_verified"])
+        self.assertEqual(self.result["reason"], "host_execution_failed_after_business_completion")
+        self.assertEqual(self.result["status"], "failed")
+
+
 class RunnerBoundaryTests(unittest.TestCase):
     def test_native_export_rejects_external_directories_commands_and_symlinks_before_starting_processes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -841,7 +905,8 @@ timer.cancel()
             self.assertEqual(result['reason'], 'host_execution_failed_after_business_completion')
 
     def test_workbuddy_image_review_resumes_only_unfinished_work(self):
-        review = {'status': 'pending', 'id': 'review', 'version': 1, 'manifest_hash': 'manifest'}
+        review = {'status': 'pending', 'id': 'review', 'version': 1, 'manifest_hash': 'manifest',
+                  'session_id': 'run', 'step_id': 'generate_image'}
         for host, max_turns, needs_resume, slot in [
             (None, 2, False, 'generated_image_output'),
             ('host', 1, False, 'generated_image_output'),
@@ -902,7 +967,7 @@ timer.cancel()
                   patch.object(runner, 'invoke', return_value=turn) as invoke):
                 runner.finish_run(SimpleNamespace(timeout=30, max_turns=6), result, directory, client, {'workbuddy': ['fixture']})
             self.assertEqual(invoke.call_count, 1)
-            self.assertEqual(client.calls, ['workflow.state', 'workflow.session.stop'])
+            self.assertEqual(client.calls, ['workflow.state', 'workflow.state', 'workflow.session.stop'])
             self.assertEqual(result['status'], 'blocked')
             self.assertEqual(result['reason'], 'provider_quota_exhausted')
 
@@ -923,6 +988,28 @@ timer.cancel()
         with self.assertRaises(RuntimeError):
             runner.unpack({"result": {"isError": True, "content": [{"type": "text", "text": "private payload"}]}})
         self.assertEqual(runner.unpack({"result": {"content": [{"type": "text", "text": '{"workflows": []}'}]}}), {"workflows": []})
+
+    def test_dsh_final_text_does_not_hide_turn_end_error_or_expose_its_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'mcp.jsonl').write_text('{"tool":"old"}\n')
+            command = [sys.executable, '-c', '''import json, sys
+with open("mcp.jsonl", "a") as trace:
+    print(json.dumps({"tool":"workflow.artifact.publish"}), file=trace)
+for reason in [{"kind":"completed"}, {"kind":"error","error":{
+        "code":"TIMEOUT","status":504,"message":"private-detail","requestId":"private-id"}}]:
+    print(json.dumps({"type":"status","phase":"turn_end","reason":reason}))
+print(json.dumps({"type":"final","text":"private-final"}))
+sys.exit(1)''']
+            turn = runner.invoke_process(command, os.environ.copy(), '', root, 5)
+            self.assertEqual(turn['exit_code'], 1)
+            self.assertEqual(turn['dsh_turn_end'], {"kind": "error", "code": "TIMEOUT", "status": 504})
+            self.assertEqual(turn['failed_turn_mcp'], [{"tool": "workflow.artifact.publish"}])
+            self.assertNotIn("private-", json.dumps(turn))
+            self.assertEqual(runner.dsh_turn_end({"kind": "error", "error": {"code": "private-code"}}),
+                             {"kind": "error", "code": "UNKNOWN"})
+            self.assertEqual(runner.provider_block_reason({"dsh_turn_end": {"code": "ACCOUNT_QUOTA"}}),
+                             "provider_quota_exhausted")
 
     def test_codex_image_failure_records_only_exit_code_and_known_markers(self):
         event = {'type': 'item.completed', 'item': {'type': 'command_execution', 'status': 'failed',
@@ -970,6 +1057,28 @@ print(json.dumps({'type':'assistant','message':{'content':[{'type':'thinking','t
             (path / "mcp.jsonl").write_text(json.dumps({"event": "tool_call", "tool": "workflow.list"}) + '\n{"partial"')
             self.assertEqual(len(runner.trace_events(path)), 1)
 
+    def test_xml_parsing_failure_is_a_recoverable_artifact_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "broken.pptx"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("ppt/presentation.xml", "<presentation>")
+            with self.assertRaisesRegex(ValueError, "presentation.xml"):
+                runner.validate_file(path, "ppt")
+
+    def test_outline_checks_are_consistent_across_transports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(home=root, server="http://localhost:8090")
+            blank = " " * 100
+            for value in (blank, {"text": blank}, {"content_base64": base64.b64encode(blank.encode()).decode()},
+                          "/uploads/test.md", [{"download_url": "/api/outline"}]):
+                item = {"artifact_id": "outline", "slot": "write_outline_document", "value": value}
+                responses = iter([{"artifacts": [item]}, {"artifact": item}])
+                client = SimpleNamespace(call=lambda *args, **kwargs: next(responses))
+                with (self.subTest(value=value), patch.object(runner.LocalAPI, "download", return_value=blank.encode()),
+                      self.assertRaisesRegex(ValueError, "outline")):
+                    runner.collect_artifacts(client, args, "run", root, "paper")
+
     def test_pptx_rejects_a_zip_without_a_presentation(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fake.pptx"
@@ -987,6 +1096,16 @@ print(json.dumps({'type':'assistant','message':{'content':[{'type':'thinking','t
             with self.assertRaisesRegex(ValueError, "slide count"):
                 runner.validate_file(path, "ppt", expected_pages=3)
             self.assertEqual(runner.validate_file(path, "ppt", expected_pages=1)["slides"], 1)
+
+    def test_paper_must_not_be_titled_as_an_outline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "paper.md"
+            body = "\n## 摘要\n" + "检索测试" * 150 + "\n附注：论文大纲"
+            path.write_text("# 检索增强生成系统的功能测试方法：论文大纲" + body, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "paper_title_still_labeled_as_outline"):
+                runner.validate_file(path, "paper")
+            path.write_text("# 检索增强生成系统的功能测试方法" + body, encoding="utf-8")
+            self.assertGreater(runner.validate_file(path, "paper")["characters"], 500)
 
     def test_paper_rejects_empty_and_off_topic_files(self):
         with tempfile.TemporaryDirectory() as tmp:

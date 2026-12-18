@@ -58,7 +58,7 @@ jobs:
     outputs:
       sha: ${{ steps.snapshot.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: refs/heads/main
           fetch-depth: 1
@@ -84,11 +84,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.snapshot.outputs.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Install test dependencies
@@ -115,15 +115,15 @@ jobs:
       NODE_OPTIONS: --max-old-space-size=4096
       TEST_AGENT: ${{ matrix.agent }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: ${{ needs.snapshot.outputs.sha || github.sha }}
           persist-credentials: false
           submodules: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.25.14'
           cache-dependency-path: |
@@ -131,14 +131,15 @@ jobs:
             local/lazymind-cli/go.sum
             backend/core/go.sum
             scripts/agent_e2e_hosted.py
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
+          package-manager-cache: false
           node-version: '22.22.2'
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: '10.0.0'
           run_install: false
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
         with:
           version: '0.12.10'
       - name: Install test supervisor dependencies
@@ -159,13 +160,12 @@ jobs:
       - name: Start a fresh source-built LazyMind and authenticate normally
         run: python scripts/agent_e2e_hosted.py start
       - name: Install selected pinned Agent CLIs
+        id: agent-clis
         shell: bash
         run: python scripts/agent_e2e_hosted.py install-agents --agent "$TEST_AGENT"
       - name: Prepare PPT exporter and Chromium
         id: ppt-exporter
         if: ${{ !inputs.probe_only && (inputs.case == 'ppt' || (inputs.case || 'all') == 'all') }}
-        # In a full run the PPT case rejects missing dependencies independently of paper and meme.
-        continue-on-error: ${{ (inputs.case || 'all') == 'all' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -177,42 +177,11 @@ jobs:
           node --input-type=module -e 'import {chromium} from "playwright"; const b=await chromium.launch({headless:true}); console.log("Chromium",b.version()); await b.close();'
       - name: Prepare LibreOffice for native PPTX visual review
         if: ${{ steps.ppt-exporter.outcome == 'success' }}
-        continue-on-error: ${{ (inputs.case || 'all') == 'all' }}
-        timeout-minutes: 15
-        shell: python
-        run: |
-          import os
-          import shutil
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          deps = Path(os.environ['HOSTED_ROOT']) / 'build/deps/python'
-          if sys.platform == 'win32':
-              python = deps / 'windows-amd64/algorithm/Scripts/python.exe'
-              office = Path(os.environ['ProgramFiles']) / 'LibreOffice/program/soffice.com'
-              install = ['choco', 'install', 'libreoffice-fresh', '-y', '--no-progress']
-          else:
-              python = deps / 'darwin-amd64/algorithm/bin/python'
-              office = Path('/Applications/LibreOffice.app/Contents/MacOS/soffice')
-              install = ['brew', 'install', '--cask', 'libreoffice']
-
-          # Preserve the venv's bin/python symlink so it loads the algorithm dependencies.
-          subprocess.run([python, '-c', 'import fitz, pptx'], check=True, timeout=60)
-          if not office.is_file():
-              existing = shutil.which('soffice') or shutil.which('libreoffice')
-              if existing:
-                  office = Path(existing).resolve(strict=True)
-              else:
-                  subprocess.run(install, check=True)
-          version = subprocess.check_output([office, '--version'], text=True, timeout=60).strip()
-          if not version.startswith('LibreOffice '):
-              raise RuntimeError(f'Unexpected LibreOffice version from {office}: {version!r}')
-          print(f'{office}: {version}')
-          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
-              env.write(f'LAZYMIND_LIBREOFFICE_PATH={office}\n')
-              env.write(f'LAZYMIND_CI_PPT_PYTHON={python}\n')
+        timeout-minutes: 24
+        run: python scripts/agent_e2e_hosted.py prepare-ppt-review
       - name: Run sequential cases with independent results and isolated model routes
+        # Keep setup failures visible. The PPT preflight blocks only that case.
+        if: ${{ !cancelled() && steps.agent-clis.outcome == 'success' }}
         shell: bash
         env:
           TEST_CASE: ${{ inputs.case || 'all' }}
@@ -238,13 +207,17 @@ jobs:
       - name: Write test reports
         if: always()
         shell: bash
+        env:
+          TEST_CASE: ${{ inputs.case || 'all' }}
+          PROBE_ONLY: ${{ inputs.probe_only || false }}
         run: |
-          if [[ -n "${HOSTED_ROOT:-}" && -d "$HOSTED_ROOT/results" ]]; then
-            status=0
-            python scripts/agent_e2e.py report --output "$HOSTED_ROOT/results" || status=$?
-            cat "$HOSTED_ROOT/results/report.md" >> "$GITHUB_STEP_SUMMARY"
-            exit "$status"
-          fi
+          output="$RUNNER_TEMP/lazymind-hosted/results"
+          options=(report --output "$output" --agent "$TEST_AGENT" --case "$TEST_CASE")
+          if [[ "$PROBE_ONLY" == true ]]; then options+=(--probe); fi
+          status=0
+          python scripts/agent_e2e.py "${options[@]}" || status=$?
+          cat "$output/report.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - name: Diagnose setup failure
         if: failure()
         run: python scripts/agent_e2e_hosted.py diagnose
@@ -252,7 +225,7 @@ jobs:
         if: always()
         run: python scripts/agent_e2e_hosted.py stop
       - name: Upload reports and actual generated deliverables
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always()
         with:
           name: hosted-agent-e2e-${{ matrix.os }}-${{ matrix.agent != (inputs.agent || 'all') && format('{0}-', matrix.agent) || '' }}${{ github.run_id }}-attempt-${{ github.run_attempt }}
@@ -278,13 +251,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.25.11'
           cache-dependency-path: local/lazymind-cli/go.sum
@@ -301,16 +274,17 @@ jobs:
         os: [ubuntu-latest, windows-2025]
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
+          package-manager-cache: false
           node-version: '20'
       - name: Test WSL path and result handling
         if: runner.os == 'Linux'
         run: node --test desktop/scripts/assistant-bridge-wsl.test.mjs
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         if: runner.os == 'Windows'
         with:
           go-version: '1.25.11'
