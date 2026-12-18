@@ -4,11 +4,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import agent_e2e as runner
@@ -22,6 +24,72 @@ def passed(digest):
 
 
 class FinalPptxReviewTests(unittest.TestCase):
+    def test_export_helper_corrects_rejected_inputs_then_uses_the_case_deck_and_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            case = root / 'CI 用例'
+            deck = case / 'deck'
+            pages = deck / 'pages'
+            pages.mkdir(parents=True)
+            config = root / 'route.json'
+            config.write_text(json.dumps({'version': 1, 'llm': {'api_key_env': 'FIXTURE_SESSION',
+                'base_url': 'https://model.example/v1', 'model': 'test-model'}}))
+            target = deck / 'presentation.pptx'
+
+            def helper(path):
+                env = {**os.environ, 'LAZYMIND_CI_LLM_BASE_URL': proxy.base_url, 'FIXTURE_SESSION': proxy.token}
+                result = subprocess.run([sys.executable, str(runner.SCRIPT), 'provider-ppt-export',
+                    '--providers-config', str(config), '--deck-dir', str(path)], cwd=case, env=env,
+                    capture_output=True, encoding='utf-8', timeout=10)
+                self.assertNotIn(proxy.token, result.stdout + result.stderr)
+                self.assertNotIn('private-fixture', result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                data = json.loads(result.stdout)
+                self.assertEqual(result.returncode, 0 if data['status'] == 'ok' else 1)
+                return data
+
+            def rejected(path, code):
+                data = helper(path)
+                self.assertEqual(data['error'], code)
+                self.assertTrue(data['hint'])
+                self.assertEqual(proxy.diagnostics[-1], {'route': '/ci/ppt-export', 'code': code, 'status': 400})
+
+            def render(timeout):
+                with zipfile.ZipFile(target, 'w') as archive:
+                    ids = ''.join(f'<p:sldId id="{i}"/>' for i in range(1, 4))
+                    archive.writestr('ppt/presentation.xml',
+                        f'<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">{ids}</p:presentation>')
+                    for i in range(1, 4):
+                        archive.writestr(f'ppt/slides/slide{i}.xml', '<slide>检索增强生成测试</slide>')
+                return b'{"success":true,"converted":3}', b''
+
+            export = runner.ppt_export_callback(case, {}, lambda path, env: passed(hashlib.sha256(path.read_bytes()).hexdigest()))
+            with (runner.providers.ModelProxy({}, ppt_export=export) as proxy,
+                  patch.object(runner.shutil, 'which', return_value='node'),
+                  patch.object(runner.host_platform, 'ProcessTree') as tree):
+                rejected('../private-fixture', 'export_must_use_this_fixture_deck')
+                rejected('deck', 'invalid_three_slide_fixture')
+                for i in range(1, 4):
+                    (pages / f'page_{i:03}.html').write_text('<h1>检索测试</h1>', encoding='utf-8')
+                extra = deck / 'private-fixture.ps1'
+                extra.touch()
+                rejected(deck, 'export_fixture_unsupported_file')
+                extra.unlink()
+                notes = pages / 'page_001.notes.txt'
+                notes.write_text('讲稿', encoding='utf-16')
+                rejected('deck', 'export_fixture_invalid_encoding')
+                notes.write_text('讲稿', encoding='utf-8')
+                tree.assert_not_called()
+                tree.return_value.process.returncode = 0
+                tree.return_value.process.communicate.side_effect = render
+                for path in ('deck', deck):
+                    result = helper(path)
+                    self.assertEqual(result['status'], 'ok')
+                    self.assertEqual(Path(result['path']), target)
+                    self.assertTrue(review.verified(result['review'], hashlib.sha256(target.read_bytes()).hexdigest()))
+                    self.assertIn(str(deck), tree.call_args.args[0])
+                    self.assertEqual(tree.call_args.kwargs['env'], {'LAZYMIND_PPT_EXTERNAL_OFFLINE': '1'})
+
     def test_review_sends_each_rendered_page_to_the_configured_model(self):
         with tempfile.TemporaryDirectory() as tmp:
             pages = [Path(tmp) / f'{n}.png' for n in range(3)]

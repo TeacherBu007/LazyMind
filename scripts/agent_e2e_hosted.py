@@ -340,7 +340,11 @@ def install_workbuddy(p, node):
     archive, digest = download_workbuddy(p.root)
     buddy = p.root / 'workbuddy'
     if platform.IS_WINDOWS:
-        install_workbuddy_windows(archive, buddy)
+        # The signed NSIS installer embeds a 7z payload. Launching the desktop
+        # installer leaves the CLI in a live, auto-updating application tree.
+        extractor = shutil.which('7z') or str(Path(os.environ['ProgramFiles']) / '7-Zip/7z.exe')
+        run([extractor, 'x', '-t7z', '-y', '-o' + str(buddy), str(archive),
+             'resources/app.asar.unpacked/cli/*'], timeout=600)
     else:
         with zipfile.ZipFile(archive) as source:
             # Only the genuine bundled CLI is needed for headless CI.
@@ -357,8 +361,21 @@ def install_workbuddy(p, node):
         # Give public layout clues, without dumping app files or user data.
         print('WorkBuddy CLI candidates: ' + json.dumps([str(x.relative_to(buddy)) for x in buddy.rglob('*codebuddy*')][:20]))
         raise RuntimeError('Expected one genuine WorkBuddy bundled CLI')
+    launcher = launchers[0]
+    command = [node, str(launcher)]
+    if platform.IS_WINDOWS:
+        # --version reads package.json without loading the Windows startup
+        # modules, the actual bundle or its lazy chunks.
+        cli = launcher.parent.parent
+        chunks = cli / 'dist/lazy-lite-wb'
+        manifest = json.loads((chunks / 'manifest.json').read_text(encoding='utf-8'))
+        if (not (cli / 'dist/codebuddy-lite-wb.mjs').is_file() or not manifest.get('lazy_files')
+                or any(not (chunks / name).is_file() for name in manifest['lazy_files'])):
+            raise RuntimeError('Incomplete WorkBuddy CLI bundle')
+        env = {**os.environ, **e2e.workbuddy_environment(launcher, p.root / 'workbuddy-config')}
+        subprocess.run([*command, '--help'], env=env, check=True, timeout=60, stdout=subprocess.DEVNULL)
     archive.unlink()
-    return [node, str(launchers[0])], digest
+    return command, digest
 
 
 def install_agents(p, agent='all'):

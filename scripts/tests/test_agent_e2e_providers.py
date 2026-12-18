@@ -327,6 +327,23 @@ class ModelProxyTests(unittest.TestCase):
         self.assertEqual(seen, [{'deck_dir': 'fixture/deck'}])
         self.assertEqual(self.received, [])
 
+    def test_export_exceptions_report_only_safe_codes_without_provider_fallback(self):
+        def export(body):
+            raise error
+
+        with providers.ModelProxy(self.config, ppt_export=export) as proxy:
+            row = {'base_url': proxy.base_url, 'api_key': proxy.token}
+            for error, code, status in (
+                (ValueError('export_repair_budget_exhausted'), 'export_repair_budget_exhausted', 409),
+                (OSError('private-path'), 'ci_ppt_export_io_failed', 500),
+                (RuntimeError('private-key'), 'ci_ppt_export_failed', 500),
+            ):
+                result = providers.proxy_ppt_export(row, Path('deck'))
+                self.assertEqual(result, {'status': 'failed', 'error': code, 'http_status': status})
+                self.assertEqual(proxy.diagnostics[-1], {'route': '/ci/ppt-export', 'status': status, 'code': code})
+            self.assertNotIn('private', json.dumps(proxy.diagnostics))
+        self.assertEqual(self.received, [])
+
     def test_responses_sse_and_json_keep_output_and_adapt_only_usage_breakdown(self):
         value = {'output': [{'text': 'actual response'}], 'usage': {'input_tokens': 10,
             'input_tokens_details': {'cached_tokens': 5, 'cache_write_tokens_details': {'ttl_12h_tokens': 0}}}}

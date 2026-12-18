@@ -35,9 +35,11 @@
 - 托管任务构建连接器 CLI 时，若 Go 下载依赖遇到连接超时或重置，分别等待 2 秒和 4 秒，最多重试两次。编译错误和权限拒绝直接报错。
 - 论文用例先提交研究材料、写作方向、语言和篇幅。收到 `workflow.start` 的 `needs_input` 后，测试控制器才在原 Agent 会话中一次回答缺少的已知字段。默认投稿目标为通用学术标准（`general`），参考文献为 0 篇。答案集中在 `scripts/agent_e2e.py` 的 `PAPER_START_ANSWERS`。遇到缺少附件、未知问题或再次追问时，用例标记为阻塞。大纲审核仍由 `approve_test_reviews` 控制，JUnit 中的 `paper_answer_fields` 记录本次答复涉及的字段。
 - Codex 0.151.0、DeepSeek Harness 0.2.1-rc.2，使用 `scripts/ci-agent-tools/` 下各自的锁文件安装。每个 Job 只安装所选 Agent，单个 Job 运行 `all` 时安装三个。WorkBuddy 5.11.4.44121853 来自官方更新服务，安装前核对固定 SHA-256。使用的是 WorkBuddy 自带的 CLI。
+- Windows 业务任务用 7-Zip 从校验过的安装包中单独解出 WorkBuddy CLI，检查主模块和清单中的分块文件，再以业务启动环境执行 `--help`。若启动时报告 `MODULE_NOT_FOUND` 且还没有 MCP 事件，报告标记为 `workbuddy_cli_module_missing`。独立的 `workbuddy-desktop` 检查仍会安装桌面应用。
 - PPT 导出依赖使用工作流自带锁文件安装，并安装、实际启动 Chromium。
 - PPT 用例固定选择原生输出：`workflow.start` 显式传入 `clarification_values.presentation_output_format=native_pptx`，分析阶段保持该值。控制器将这个固定用例已确认的输出选择绑定到实际 MCP 启动请求；Agent 遗漏该字段或误选 HTML 时也以 `native_pptx` 启动，保留其他启动答案、固定 revision 和幂等键，并在调用摘要记录实际绑定的输出格式。该绑定只作用于本套 CI 的 PPT 用例，不改变产品中用户选择 HTML 的行为。宿主导出使用的 HTML 仅为内部中间文件，不发布为工作流 HTML 预览；最终向 `native_pptx` 发布真实 PPTX。
 - 托管模型的 PPT 用例通过测试控制器提供的原生导出服务运行可信导出程序，避免 Codex 的 macOS 沙箱限制 Chromium 的系统通信。服务只监听本机、要求本轮短期令牌，只接受本测试的固定三页 deck；离线渲染、禁用字体嵌入、不接受任意命令或外部文件。Agent 仍须生成内容、发布真实 PPTX 并完成 LazyMind 工作流。
+- `provider-ppt-export` 接受用例目录下的相对路径 `deck` 或对应的绝对路径。页面和讲稿使用 UTF-8，样式写在 HTML 内，脚本和临时文件放在 `deck` 外。输入校验失败时，辅助命令返回错误码和修正提示 `hint`，可在当前步骤中纠正。失败报告的 `provider_diagnostics` 会记录 `/ci/ppt-export` 的状态及错误码。导出和审核仍需满足原有验收条件。
 - 托管 PPT 用例将逐页讲稿写到 `deck/pages/page_NNN.notes.txt`，在导出时写入备注。导出服务随后用已安装的算法环境执行产品的 `DeliveryReview`，通过 LibreOffice 和 PyMuPDF 渲染最终 PPTX，以本轮 LLM 审核三页真实截图。模型需支持图片输入。发现问题时最多尝试两次局部几何修复，每次重新渲染并审核。审核不可用或未通过时保留原件，不能判成功。
 - 通过审核后，Agent 原样发布返回的 PPTX。控制器核对下载文件和审核回执的 SHA-256，JUnit 的 `ppt_reviews` 记录页数、修复次数、模型请求数和渲染耗时。若准备渲染环境失败，全量任务仍会继续执行论文与静态图片用例。只读探测、纯论文和纯生图任务无需安装 LibreOffice。
 - 中文字幕使用来自 Google Fonts 官方仓库固定提交的 Noto Sans SC，核对 SHA-256 并验证汉字字形，附带字体许可；不依赖 Windows 是否预装中文字体。
@@ -53,6 +55,7 @@
 - 排查 Windows Codex 生图失败时，先看 `failure-diagnostics.json` 中各轮的 `diagnostics` 和 `provider_diagnostics`。`provider_image_exit_*` 表示辅助命令退出状态，`ci_image_provider_failed`、`ci_image_download_failed`、`ci_image_decode_failed` 和 `ci_image_write_failed` 分别对应请求、下载、解码和写盘。模型校验失败会记录路径和 `ci_proxy_model_mismatch`，便于区分审批所在的 `/responses` 与生图请求。
 - 模型接口明确报告余额耗尽时，场景标记为 `provider_quota_exhausted`，保留有限的 HTTP 状态和错误代码，不再尝试重连来修复额度问题。CLI 即使返回退出码 0，只要报告宿主错误，也会停止该场景的后续轮次；其他场景仍分别记录结果。
 - 生图用例只要求白色小猫、512×512 单张静态图片，不要求动作、不添加字幕或其他文字。验收时，生图服务自动附带的 AI 生成类水印不计为文字。必须发布 generated_image_output 完整图片，不能只发布底图或路径。解码、尺寸与哈希检查不证明视觉质量；generated-base.png 同时保留供人工验收。命令行参数 meme 为兼容旧调用保留名称。
+- 白猫用例在 `analyze_subject` 阶段单独发布内联的 `workflow_routing`。控制器核对 `CREATE_NEW` 路由和 `image_generator` 依赖，确认只执行 `optimize_prompt`、`generate_image` 两个后续步骤，跳过收集素材和后期处理。若路由错误，测试控制器会返回四行参考格式，Agent 可以保留原执行和序号纠正后重新提交。控制器不会代写路由或替用户审批。
 
 ## 定时 main 快照测试
 

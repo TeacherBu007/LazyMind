@@ -149,6 +149,29 @@ class ImageFailure(ProviderConfigurationError):
         self.code = code
 
 
+# Only these local validation failures are safe to publish and correct in the
+# current step. Never forward exception text, file names or upstream bodies.
+PPT_EXPORT_HINTS = {
+    'invalid_export_request': '请使用提供的导出命令，仅传入本用例的 deck 目录。',
+    'export_must_use_this_fixture_deck': '请使用本次测试目录下的 deck 实体目录。',
+    'export_fixture_cannot_link_external_files': 'deck 中只允许本地普通文件和目录，不能使用链接。',
+    'export_fixture_too_many_files': 'deck 下最多允许 40 个文件和目录。',
+    'export_fixture_too_large': 'deck 下文件合计不能超过 32 MiB。',
+    'export_fixture_unsupported_file': '请将脚本和临时文件移出 deck，将样式内联到 HTML。',
+    'invalid_three_slide_fixture': 'deck/pages 下的 HTML 必须恰好为 page_001.html、page_002.html、page_003.html。',
+    'export_fixture_invalid_encoding': '请将页面和讲稿保存为 UTF-8。',
+    'invalid_export_pptx': '请检查导出的三页是否完整，正文应包含可编辑的“检索”和“测试”文字。',
+}
+PPT_EXPORT_STATUS = {
+    **dict.fromkeys(PPT_EXPORT_HINTS, 400),
+    'export_already_running': 409,
+    'export_repair_budget_exhausted': 409,
+    'node_not_installed': 500,
+    'ci_ppt_export_io_failed': 500,
+    'ci_ppt_export_failed': 500,
+}
+
+
 class ModelProxy:
     """Own provider credentials; the Agent receives only a transient loopback token."""
     def __init__(self, config, ppt_export=None, *, static_image=False):
@@ -206,11 +229,22 @@ class ModelProxy:
                     try:
                         length = int(self.headers.get('Content-Length', '0'))
                         if not 0 < length <= 4096:
-                            raise ValueError('invalid_export_request')
-                        result = owner.ppt_export(json.loads(self.rfile.read(length)))
+                            raise ValueError
+                        body = json.loads(self.rfile.read(length))
+                    except (OSError, ValueError):
+                        self.reject(400, 'invalid_export_request', route)
+                        return
+                    try:
+                        result = owner.ppt_export(body)
+                    except OSError:
+                        self.reject(500, 'ci_ppt_export_io_failed', route)
+                    except (ValueError, RuntimeError) as error:
+                        code = str(error)
+                        if code not in PPT_EXPORT_STATUS:
+                            code = 'ci_ppt_export_failed'
+                        self.reject(PPT_EXPORT_STATUS[code], code, route)
+                    else:
                         self.reply(200, result)
-                    except (OSError, ValueError, RuntimeError):
-                        self.reject(400, 'ci_ppt_export_rejected')
                     return
                 name = 'image' if route == '/images/generations' else 'llm'
                 if (route not in ('/chat/completions', '/responses', '/images/generations')
@@ -296,6 +330,23 @@ def request_json(row, suffix, payload, timeout=90, *, diagnostics=None):
         if diagnostics is not None:
             diagnostics.append(http_diagnostic(error, suffix, row))
         raise ProviderConfigurationError(f'模型接口返回 HTTP {error.code}；请检查端点、Key 权限、模型及额度。') from None
+
+
+def proxy_ppt_export(row, deck):
+    if urllib.parse.urlsplit(row['base_url']).hostname != '127.0.0.1' or not deck:
+        raise ValueError("Native CI export requires this turn's loopback capability")
+    diagnostics = []
+    try:
+        return request_json(row, '/ci/ppt-export', {'deck_dir': str(deck)}, timeout=1200,
+                            diagnostics=diagnostics)
+    except ProviderConfigurationError:
+        detail = diagnostics[-1] if diagnostics else {}
+        code = detail.get('code')
+        if code in PPT_EXPORT_HINTS:
+            return {'status': 'failed', 'error': code, 'hint': PPT_EXPORT_HINTS[code]}
+        if code not in PPT_EXPORT_STATUS:
+            code = 'ci_ppt_export_failed'
+        return {'status': 'failed', 'error': code, 'http_status': detail.get('status')}
 
 
 def download_image(url):

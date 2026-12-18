@@ -70,6 +70,50 @@ class HostedCliBuildTests(unittest.TestCase):
 
 
 class HostedAgentInstallTests(unittest.TestCase):
+    def test_windows_workbuddy_extracts_and_loads_pinned_cli_without_launching_desktop(self):
+        for missing in ('', 'bundle', 'chunk', 'startup'):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                archive = root / 'workbuddy.exe'
+                archive.touch()
+                cli = root / 'workbuddy/resources/app.asar.unpacked/cli'
+                launcher = cli / 'bin/codebuddy'
+                chunks = cli / 'dist/lazy-lite-wb'
+
+                def extract(command, **kwargs):
+                    self.assertEqual(command, ['7z.exe', 'x', '-t7z', '-y', '-o' + str(root / 'workbuddy'),
+                                               str(archive), 'resources/app.asar.unpacked/cli/*'])
+                    launcher.parent.mkdir(parents=True)
+                    (cli / 'product.json').write_text('{}')
+                    chunks.mkdir(parents=True)
+                    (chunks / 'manifest.json').write_text('{"lazy_files":["fixture.mjs"]}')
+                    if missing != 'chunk':
+                        (chunks / 'fixture.mjs').touch()
+                    if missing != 'bundle':
+                        (cli / 'dist/codebuddy-lite-wb.mjs').touch()
+                    launcher.write_text(
+                        'import os,sys,pathlib\n'
+                        'assert sys.argv[1:] == ["--help"]\n'
+                        'assert os.environ["CODEBUDDY_FORCE_LITE_WB_BUNDLE"] == "1"\n'
+                        'assert os.environ["CODEBUDDY_HOST"] == "workbuddy-desktop"\n'
+                        'assert pathlib.Path(os.environ["ACC_PRODUCT_CONFIG_PATH"]).is_file()\n'
+                        'pathlib.Path(__file__).with_suffix(".loaded").touch()\n'
+                        f'sys.exit({int(missing == "startup")})\n')
+
+                with (patch.object(hosted.platform, 'IS_WINDOWS', True),
+                      patch.object(hosted, 'download_workbuddy', return_value=(archive, 'digest')),
+                      patch.object(hosted.shutil, 'which', return_value='7z.exe'),
+                      patch.object(hosted, 'run', side_effect=extract)):
+                    if missing:
+                        error = subprocess.CalledProcessError if missing == 'startup' else RuntimeError
+                        with self.assertRaises(error):
+                            hosted.install_workbuddy(SimpleNamespace(root=root), sys.executable)
+                    else:
+                        command, digest = hosted.install_workbuddy(SimpleNamespace(root=root), sys.executable)
+                        self.assertEqual((command, digest), ([sys.executable, str(launcher)], 'digest'))
+                        self.assertFalse(archive.exists())
+                self.assertEqual(launcher.with_suffix('.loaded').exists(), missing in ('', 'startup'))
+
     def test_windows_install_only_prepares_selected_agents(self):
         for selected in (*hosted.e2e.AGENTS, 'all'):
             with (

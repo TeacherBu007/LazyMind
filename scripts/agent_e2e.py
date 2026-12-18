@@ -39,6 +39,10 @@ import agent_e2e_providers as providers
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
 AGENTS = ("codex", "workbuddy", "deepseek-harness")
+STATIC_IMAGE_ROUTE = """WORKFLOW: CREATE_NEW
+REQUIRES: image_generator
+NEXT_STEPS: optimize_prompt,generate_image
+SKIP_STEPS: collect_materials,enhance_image"""
 CASES = {
     "ppt": ("ppt-workflow", "使用 PPT 工作流，根据本目录 materials.md 制作3页中文演示文稿。主题为检索增强生成测试，受众为软件测试工程师，科研风格、白底黑字，禁用AI背景图，不联网、不使用模板。最终输出选择原生 PPTX（presentation_output_format=native_pptx），不选择 HTML 工作流分支。必须交付可下载的PPTX，包含目标、方法和结论，不得把HTML预览当成PPTX交付。"),
     "paper": ("paper-writing", "使用论文写作工作流，仅根据本目录 materials.md 写一篇约800字的中文短论文，主题为检索增强生成系统的功能测试方法。"
@@ -178,10 +182,10 @@ def private_config(path, text):
     temporary.replace(path)
 
 
-def prepare_connection(args, directory, workflow_id, revision_id, mode, expected=None):
+def prepare_connection(args, directory, workflow_id, revision_id, mode, expected=None, *, case=None):
     snapshot = assert_connection(args, expected) if expected else connection_snapshot(args)
     context = {**snapshot, "generation": uuid.uuid4().hex, "workflow_id": workflow_id,
-               "revision_id": revision_id, "mode": mode}
+               "revision_id": revision_id, "mode": mode, "case": case}
     private_config(directory / "connection.json", json.dumps(context, ensure_ascii=False, indent=2))
     return context
 
@@ -205,6 +209,37 @@ def bind_ppt_start_values(context, name, arguments):
     if not isinstance(values, dict):
         raise ConnectionGuardError("invalid_ppt_start_answers")
     return {**arguments, "clarification_values": {**values, "presentation_output_format": "native_pptx"}}
+
+
+def invalid_static_image_route(context, name, arguments):
+    """Catch the wrong route before the image step binds an immutable revision."""
+    if (context["mode"] != "business" or context.get("case") != "meme"
+            or context["workflow_id"] != "image-workflow" or name != "workflow.artifact.publish"):
+        return False
+    output = arguments.get("output") if isinstance(arguments, dict) else None
+    if not isinstance(output, dict) or str(output.get("slot")).strip() != "workflow_routing":
+        return False
+    # Require inline text for this short fixture. Never open an Agent-supplied path.
+    value = output.get("value")
+    if isinstance(value, dict) and set(value) in ({"text"}, {"data"}):
+        value = next(iter(value.values()))
+    if not isinstance(value, str) or output.get("value_file") or output.get("local_path"):
+        return True
+
+    def fields(text):
+        # Match the fixture's semantics while preserving the original payload.
+        # Duplicates and the order of NEXT_STEPS matter.
+        result = []
+        for line in text.split('\n'):
+            if not line.strip(' \t\r'):
+                continue
+            key, _, raw = line.partition(':')
+            key = key.strip(' \t')
+            items = [item.strip(' \t\r') for item in raw.split(',')]
+            result.append((key, sorted(items) if key == 'SKIP_STEPS' else items))
+        return sorted(result)
+
+    return fields(value) != fields(STATIC_IMAGE_ROUTE)
 
 
 def clean_env(home, server, agent=""):
@@ -323,6 +358,12 @@ def observe(args):
     def record(value):
         with lock, open(args.trace, "a", encoding="utf-8") as stream:
             stream.write(json.dumps(value, ensure_ascii=False) + "\n")
+    def reject(request, message):
+        failure = {"jsonrpc": "2.0", "id": request.get("id"), "result": {
+            "isError": True, "content": [{"type": "text", "text": message}]}}
+        with lock:
+            sys.stdout.buffer.write((json.dumps(failure) + "\n").encode())
+            sys.stdout.buffer.flush()
     if context:
         record({"event": "connection_ready", "generation": context["generation"], "time": time.time()})
     def incoming():
@@ -339,6 +380,12 @@ def observe(args):
                             if json.loads(Path(args.connection_context).read_text(encoding='utf-8'))["generation"] != context["generation"]:
                                 raise ConnectionGuardError("connection_generation_changed")
                             validate_guarded_call(context, name, arguments)
+                            if invalid_static_image_route(context, name, arguments):
+                                record({"event": "publication_rejected", "tool": name,
+                                        "code": "invalid_static_image_route", "time": time.time()})
+                                reject(request, "本次 workflow_routing 尚未发布。请在原执行中保留 seq，"
+                                       "将以下四行作为 output.value 内联文本重新发布。\n" + STATIC_IMAGE_ROUTE)
+                                continue
                             bound_arguments = bind_ppt_start_values(context, name, arguments)
                             if bound_arguments is not arguments:
                                 arguments = bound_arguments
@@ -348,11 +395,7 @@ def observe(args):
                         except (ConnectionGuardError, OSError, ValueError) as error:
                             code = str(error) if isinstance(error, ConnectionGuardError) else "connection_context_unavailable"
                             record({"event": "connection_rejected", "tool": name, "code": code, "time": time.time()})
-                            failure = {"jsonrpc": "2.0", "id": request.get("id"), "result": {
-                                "isError": True, "content": [{"type": "text", "text": code}]}}
-                            with lock:
-                                sys.stdout.buffer.write((json.dumps(failure) + "\n").encode())
-                                sys.stdout.buffer.flush()
+                            reject(request, code)
                             break
                     calls[request.get("id")] = name
                     if isinstance(arguments, dict):
@@ -690,6 +733,12 @@ def codex_review_catalog(command, env, profile, model):
     return path
 
 
+def workbuddy_environment(launcher, profile):
+    return dict(WORKBUDDY_CONFIG_DIR=str(profile), CODEBUDDY_CONFIG_DIR=str(profile),
+                ACC_PRODUCT_CONFIG_PATH=str(Path(launcher).parents[1] / "product.json"),
+                CODEBUDDY_HOST="workbuddy-desktop", CODEBUDDY_FORCE_LITE_WB_BUNDLE="1")
+
+
 def agent_command(name, directory, args, command, session=None):
     entry = {"command": sys.executable,
              "args": [str(SCRIPT), "observe", "--cli", args.cli, "--trace", str(directory / "mcp.jsonl"),
@@ -754,10 +803,7 @@ def agent_command(name, directory, args, command, session=None):
         config = directory / "workbuddy-mcp.json"
         private_config(config, json.dumps({"mcpServers": {"lazymind": entry}}, ensure_ascii=False, indent=2))
         buddy = str(Path(os.environ.get("WORKBUDDY_CONFIG_DIR", Path.home() / ".workbuddy")))
-        env.update(WORKBUDDY_CONFIG_DIR=buddy,
-                   CODEBUDDY_CONFIG_DIR=buddy,
-                   ACC_PRODUCT_CONFIG_PATH=str(Path(command[1]).parents[1] / "product.json"),
-                   CODEBUDDY_HOST="workbuddy-desktop", CODEBUDDY_FORCE_LITE_WB_BUNDLE="1")
+        env.update(workbuddy_environment(command[1], buddy))
         cmd = command + ["-p", "--output-format", "stream-json", "--strict-mcp-config",
                          "--mcp-config", str(config)]
         supplied = providers.load(getattr(args, 'providers_config', None)) if getattr(args, 'providers_config', None) else None
@@ -867,6 +913,9 @@ def probe_agent_connection(args, agent, directory, command, workflow_id, revisio
             return attempts
         if reason := provider_block_reason(turn):
             raise ConnectionGuardError(reason)
+        if (agent == "workbuddy" and turn["exit_code"] and not events
+                and "MODULE_NOT_FOUND" in turn["diagnostics"]):
+            raise ConnectionGuardError("workbuddy_cli_module_missing")
         if any("Authentication required" in d or "not logged in" in d for d in turn["diagnostics"]):
             raise ConnectionGuardError("host_authentication_required")
     raise ConnectionGuardError("connection_recovery_exhausted")
@@ -1299,7 +1348,7 @@ def resume_locked(args, path):
     try:
         expected = result.get("connection_context") or connection_snapshot(args)
         result["connection_context"] = prepare_connection(args, path.parent, result["workflow_id"],
-                                                         result["revision_id"], "business", expected)
+                                                         result["revision_id"], "business", expected, case=result["case"])
         client = MCP(args.cli, clean_env(args.home, args.server))
         result.setdefault("previous_results", []).append({"status": result.get("status"), "reason": result.get("reason"), "turns": len(result.get("turns", []))})
         result.update(status="running", reason=None, supervisor_pid=os.getpid())
@@ -1323,17 +1372,26 @@ def ppt_export_callback(directory, env, review=None):
     lock = threading.Lock()
     calls = 0
 
+    def check_pptx(path):
+        try:
+            return validate_file(path, 'ppt')
+        except (ValueError, zipfile.BadZipFile, KeyError, ET.ParseError):
+            raise ValueError('invalid_export_pptx') from None
+
     def export(body):
         nonlocal calls
         if not isinstance(body, dict) or set(body) != {'deck_dir'} or not isinstance(body['deck_dir'], str):
             raise ValueError('invalid_export_request')
         deck = root / 'deck'
-        if deck.is_symlink() or deck.resolve() != deck or Path(body['deck_dir']).resolve() != deck:
+        # The Agent runs in the case directory, the proxy runs in the checkout.
+        requested = root / body['deck_dir']
+        if (deck.is_symlink() or not deck.is_dir() or deck.resolve() != deck
+                or requested.resolve() != deck):
             raise ValueError('export_must_use_this_fixture_deck')
         files, pending = [], [deck]
         while pending:
             for path in pending.pop().iterdir():
-                if path.is_symlink() or not path.resolve().is_relative_to(deck):
+                if path.is_symlink() or path.resolve() != path or not (path.is_file() or path.is_dir()):
                     raise ValueError('export_fixture_cannot_link_external_files')
                 files.append(path)
                 if len(files) > 40:
@@ -1341,10 +1399,22 @@ def ppt_export_callback(directory, env, review=None):
                 if path.is_dir():
                     pending.append(path)
         allowed = {'.html', '.txt', '.md', '.json', '.svg', '.png', '.jpg', '.jpeg', '.pptx'}
-        if (len(files) > 40 or any(p.is_symlink() or (p.is_file() and p.suffix.lower() not in allowed) for p in files)
-                or sum(p.stat().st_size for p in files if p.is_file()) > 32 * 1024 * 1024
-                or {p.name for p in (deck / 'pages').glob('*.html')} != {'page_001.html', 'page_002.html', 'page_003.html'}):
+        if any(p.is_file() and p.suffix.lower() not in allowed for p in files):
+            raise ValueError('export_fixture_unsupported_file')
+        if sum(p.stat().st_size for p in files if p.is_file()) > 32 * 1024 * 1024:
+            raise ValueError('export_fixture_too_large')
+        pages = deck / 'pages'
+        if {p.name for p in pages.glob('*.html') if p.is_file()} != {'page_001.html', 'page_002.html', 'page_003.html'}:
             raise ValueError('invalid_three_slide_fixture')
+        # PowerShell can write UTF-16, while Chromium's offline loader and the
+        # speaker notes reader both explicitly decode the submitted bytes as UTF-8.
+        for path in files:
+            if path.parent == pages and path.name.endswith(('.html', '.notes.txt')) and path.is_file():
+                try:
+                    if '\0' in path.read_text(encoding='utf-8'):
+                        raise ValueError('export_fixture_invalid_encoding')
+                except UnicodeDecodeError:
+                    raise ValueError('export_fixture_invalid_encoding') from None
         if not lock.acquire(blocking=False):
             raise ValueError('export_already_running')
         try:
@@ -1375,12 +1445,13 @@ def ppt_export_callback(directory, env, review=None):
             payload = next((json.loads(line) for line in reversed(stdout.decode('utf-8', errors='replace').splitlines())
                             if line.startswith('{') and line.endswith('}')), {})
             if tree.process.returncode or not payload.get('success') or payload.get('converted') != 3:
-                return {'status': 'failed', 'error': safe_diagnostic(payload.get('error') or stderr.decode('utf-8', errors='replace'))}
+                return {'status': 'failed', 'error': safe_diagnostic(payload.get('error') or payload.get('reason')
+                        or stderr.decode('utf-8', errors='replace') or 'native_ppt_export_failed')}
             path = deck / 'presentation.pptx'
-            check = validate_file(path, 'ppt')
+            check = check_pptx(path)
             if review:
                 receipt = review(path, export_env)
-                check = validate_file(path, 'ppt')
+                check = check_pptx(path)
                 if not ppt_review.verified(receipt, check['sha256']):
                     return {'status': 'failed', 'error': 'final_pptx_review_not_passed',
                             'fallback_path': str(path), 'review': receipt}
@@ -1632,23 +1703,26 @@ def run_case(args, agent, case, commands):
                   f"固定workflow_id={workflow_id}，revision_id={workflow['revision_id']}。\n"
                   + task + ("\n完整读取materials.md。" if case != "meme" else ""))
         if case == "ppt":
-            exporter = ROOT / "workflows/ppt-workflow/runtime/scripts/export_pptx/html_to_pptx.mjs"
-            browsers = Path(os.environ.get('PLAYWRIGHT_BROWSERS_PATH', str(args.home.parent / "Library/Application Support/LazyMind/deps/editable-ppt/browsers")))
             prompt += ('\n用户已明确选择原生 PPTX。workflow.start 必须显式传入 '
                        'clarification_values.presentation_output_format="native_pptx"，不要只写在 request_context 中；'
                        '测试控制器也会将这个已确认的固定用例参数绑定到实际启动请求，保留其他启动答案。'
                        '其余已确认的启动参数仍按 workflow.get 的契约一并传入。'
                        '分析步骤必须保持相同的 presentation_output_format=native_pptx，不得改成 html。'
-                       '以下导出程序使用的 HTML 只是宿主内部中间文件，不是工作流最终输出格式；'
-                       '不要调用 HTML 分支的页面准备/发布流程，不发布 preview_html 或 preview_notes。'
-                       f"\n宿主可使用已安装的确定性PPT导出程序：{exporter}。"
-                       "使用宿主终端执行该程序导出原生 PPTX 文件，不能交付HTML冒充PPTX。"
-                       "命令为node <上述程序> --deck-dir <本测试目录的deck子目录> --output presentation.pptx --force --no-embed-fonts；"
-                       "HTML页面放deck/pages目录，文件命名为page_001.html、page_002.html、page_003.html。设置LAZYMIND_PPT_EXTERNAL_OFFLINE=1，禁止自动安装依赖、联网或远程资源。"
-                       + ('托管 CI 已安装支持中文的 Noto Sans SC，HTML 优先使用该字体。' if os.environ.get('LAZYMIND_CI_RUNTIME_PROVENANCE') else '') +
-                       f"已安装浏览器目录若存在则设置PLAYWRIGHT_BROWSERS_PATH={browsers}。"
-                       "导出程序只读项目现有工具代码，输出和临时文件必须留在本测试目录。"
-                       "按步骤契约发布实际PPTX及其要求的其他产物后再完成步骤。")
+                       'HTML 仅作内部导出材料，不调用 HTML 分支，不发布 preview_html 或 preview_notes。'
+                       '在本测试目录的 deck/pages 中用 UTF-8 写入 page_001.html、page_002.html、page_003.html。'
+                       '样式内联，正文保留可编辑的“检索增强生成测试”文本。禁止自动安装依赖、联网或使用远程资源。'
+                       '输出和临时文件留在本测试目录，按步骤契约发布实际 PPTX 及其他必需产物。')
+            if os.environ.get('LAZYMIND_CI_RUNTIME_PROVENANCE'):
+                prompt += '托管 CI 已安装支持中文的 Noto Sans SC，HTML 优先使用该字体。'
+            if not getattr(args, 'managed_models', False):
+                exporter = ROOT / "workflows/ppt-workflow/runtime/scripts/export_pptx/html_to_pptx.mjs"
+                browsers = os.environ.get('PLAYWRIGHT_BROWSERS_PATH', args.home.parent / "Library/Application Support/LazyMind/deps/editable-ppt/browsers")
+                prompt += (f"\n宿主终端使用项目只读导出程序 {exporter}，设置 LAZYMIND_PPT_EXTERNAL_OFFLINE=1。"
+                           f"浏览器目录若存在则设置 PLAYWRIGHT_BROWSERS_PATH={browsers}。"
+                           "执行 node <上述程序> --deck-dir <本测试目录的deck子目录> --output presentation.pptx --force --no-embed-fonts。")
+        if case == "meme":
+            prompt += ("\n本次白猫图从文字生成。请在 analyze_subject 步骤将以下四行作为 output.value "
+                       "内联文本发布到 workflow_routing，和 subject_analysis 分开保存。\n" + STATIC_IMAGE_ROUTE)
         if agent == "deepseek-harness" and case == "meme":
             prompt += ("\n当前DSH模型只支持文本输入。不要调用read_image或把图片加入模型上下文，"
                        "这会导致模型API拒绝整个后续会话。使用实际图片生成工具和宿主文件处理能力；"
@@ -1665,11 +1739,10 @@ def run_case(args, agent, case, commands):
                 route_path = args.private_profile_root / directory.name / 'providers.json'
                 helper = host_platform.shell_command([sys.executable, str(SCRIPT), 'provider-ppt-export',
                     '--providers-config', str(route_path), '--deck-dir', str(directory / 'deck')])
-                prompt += ('\n本次 CI 的可信原生导出服务可调用已安装的 Chromium。请先在 deck/pages 写入上述三个 HTML 文件，'
-                           '讲稿分别写在同目录的 page_001.notes.txt、page_002.notes.txt、page_003.notes.txt，随导出写入备注。'
-                           '然后通过宿主终端执行以下辅助命令导出真实 PPTX：\n' + helper +
-                           '\n本次导出应使用该服务，避免 Agent 沙箱无法启动 Chromium。服务仅接受本测试 deck 目录、离线资源、'
-                           '固定三页和禁用字体嵌入；不得伪造返回结果。这些 HTML 仅为内部导出材料，工作流仍须选择 native_pptx。'
+                prompt += ('\n讲稿用 UTF-8 写入 deck/pages 下的 page_001.notes.txt、page_002.notes.txt、page_003.notes.txt。'
+                           '导出前 deck 里只放这三页和三份讲稿，脚本、临时文件留在 deck 外。'
+                           '仅通过宿主终端执行下面的命令，服务负责启动 Chromium、离线导出和写入备注。\n' + helper +
+                           '\n若服务返回输入校验错误和 hint，在当前步骤按提示纠正后再提交，不能绕过该服务。'
                            '成功后通过 output.local_path、output.content_type=file 发布实际文件到 native_pptx，再完成工作流步骤。')
                 if result['ppt_review_required']:
                     prompt += ('\n上述辅助命令同时承担宿主最终视觉审核。执行时给足 1200 秒，等待同一进程返回。'
@@ -1703,7 +1776,7 @@ def run_case(args, agent, case, commands):
             result["tools_called"] = ["workflow.list", "workflow.get"]
         else:
             result["connection_context"] = prepare_connection(args, directory, workflow_id,
-                                                              workflow["revision_id"], "business", expected)
+                                                              workflow["revision_id"], "business", expected, case=case)
             command, env = agent_command(agent, directory, args, commands[agent])
             budget = max(1, int(args.timeout - (time.time() - result["started_at"])))
             turn = invoke(command, env, prompt, directory, budget)
@@ -1773,9 +1846,7 @@ def main():
     args.private_profile_root = args.private_profile_root.expanduser().resolve()
     if args.action == 'provider-ppt-export':
         supplied = providers.load(args.providers_config, required=True)
-        if urllib.parse.urlsplit(supplied['llm']['base_url']).hostname != '127.0.0.1' or not args.deck_dir:
-            raise ValueError('Native CI export requires this turn\'s loopback capability')
-        result = providers.request_json(supplied['llm'], '/ci/ppt-export', {'deck_dir': str(args.deck_dir)}, timeout=1200)
+        result = providers.proxy_ppt_export(supplied['llm'], args.deck_dir)
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get('status') == 'ok' else 1
     if args.action in ('config-check', 'provider-image'):

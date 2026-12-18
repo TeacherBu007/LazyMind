@@ -36,6 +36,18 @@ def connection_fixture(root):
 
 
 class ConnectionFallbackTests(unittest.TestCase):
+    def test_workbuddy_missing_module_before_mcp_is_a_startup_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = connection_fixture(root)
+            child = [sys.executable, '-c', 'import sys; print("MODULE_NOT_FOUND", file=sys.stderr); sys.exit(1)']
+            with (patch.object(runner, 'agent_command', return_value=(child, os.environ.copy())) as command,
+                  self.assertRaisesRegex(runner.ConnectionGuardError, 'workbuddy_cli_module_missing')):
+                runner.probe_agent_connection(args, 'workbuddy', root, child, 'image-workflow', 'revision',
+                                              runner.connection_snapshot(args))
+            command.assert_called_once()
+            self.assertEqual(len(json.loads((root / 'connection-attempts.json').read_text())), 1)
+
     def test_provider_quota_exhaustion_does_not_reconnect_any_agent(self):
         for agent in runner.AGENTS:
             with self.subTest(agent=agent), tempfile.TemporaryDirectory() as tmp:
@@ -460,6 +472,57 @@ class ConnectionFallbackTests(unittest.TestCase):
                     events = runner.trace_events(root)
                     self.assertTrue(any(e.get('presentation_output_format') == 'native_pptx' for e in events))
                 self.assertEqual(forwarded, expected)
+
+    def test_relay_rejects_bad_static_image_route_then_accepts_correction_in_same_execution(self):
+        route = ('WORKFLOW: CREATE_NEW\nREQUIRES: image_generator\n'
+                 'NEXT_STEPS: optimize_prompt,generate_image\nSKIP_STEPS: collect_materials,enhance_image')
+        wrong = route.replace('CREATE_NEW', 'GENERATE_IMAGE')
+        for workflow, case, rejected in [('image-workflow', 'meme', 7), ('image-workflow', 'other', 0),
+                                         ('paper-writing', 'paper', 0)]:
+            with self.subTest(workflow=workflow, case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                args = connection_fixture(root)
+                args.cli = str(root / 'fixture-connector.py')
+                upstream_log = root / 'upstream.jsonl'
+                Path(args.cli).write_text('import sys,json\n'
+                    f'log={str(upstream_log)!r}\n'
+                    'for line in sys.stdin:\n'
+                    ' r=json.loads(line)\n'
+                    ' with open(log,"a") as f:f.write(json.dumps(r)+"\\n")\n'
+                    ' print(json.dumps({"jsonrpc":"2.0","id":r["id"],"result":{"saved":True}}),flush=True)\n')
+                runner.prepare_connection(args, root, workflow, 'revision', 'business', case=case)
+                requests = []
+                for output in [
+                    {'value': wrong},
+                    {'value': 'WORKFLOW: CREATE_NEW'},
+                    {'value': route.replace('image_generator', 'image_editor')},
+                    {'value': route.replace('optimize_prompt', 'collect_materials,optimize_prompt')},
+                    {'value': 'private-invalid-text'},
+                    {'value': {'text': route + '\nWORKFLOW: CREATE_NEW'}},
+                    {'value_file': str(root / 'private-route.txt')},
+                    {'value': 'private-analysis', 'slot': 'subject_analysis'},
+                    {'value': route.replace(': ', ' :\t').replace('\n', '\r\n')},
+                    {'value': route.replace('collect_materials,enhance_image', 'enhance_image, collect_materials')},
+                    {'value': {'text': route}, 'seq': 2},
+                ]:
+                    requests.append({'jsonrpc': '2.0', 'id': len(requests), 'method': 'tools/call', 'params': {
+                        'name': 'workflow.artifact.publish', 'arguments': {
+                            'session_id': 'run', 'execution_id': 'analysis', 'execution_handle': 'private-handle',
+                            'output': {'slot': 'workflow_routing', 'content_type': 'text', 'seq': 1, **output}}}})
+                process = subprocess.run([sys.executable, str(runner.SCRIPT), 'observe', '--cli', args.cli,
+                    '--trace', str(root / 'mcp.jsonl'), '--connection-context', str(root / 'connection.json')],
+                    input=''.join(json.dumps(r) + '\n' for r in requests), capture_output=True, text=True,
+                    timeout=5, check=True)
+                replies = {r['id']: r['result'] for r in map(json.loads, process.stdout.splitlines())}
+                for index in range(rejected):
+                    self.assertTrue(replies[index]['isError'])
+                    self.assertIn(route, replies[index]['content'][0]['text'])
+                for index in range(rejected, len(requests)):
+                    self.assertTrue(replies[index]['saved'])
+                self.assertEqual(list(map(json.loads, upstream_log.read_text().splitlines())), requests[rejected:])
+                self.assertEqual(sum(e.get('code') == 'invalid_static_image_route'
+                                     for e in runner.trace_events(root)), rejected)
+                self.assertNotIn('private-', (root / 'mcp.jsonl').read_text() + process.stdout)
 
     def test_live_relay_forwards_reads_and_rejects_account_switch_before_mutation(self):
         with tempfile.TemporaryDirectory() as tmp:
