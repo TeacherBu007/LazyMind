@@ -6,6 +6,7 @@ import json
 import os
 import queue
 from pathlib import Path
+from platform import machine
 import secrets
 import shutil
 import subprocess
@@ -23,11 +24,11 @@ import agent_e2e_platform as platform
 ROOT = Path(__file__).resolve().parents[1]
 WORKBUDDY_RELEASE = '5.11.4.44121853'
 STARTUP_LOGS = ('chat.log', 'core.log', 'auth-service.log', 'channel-gateway.log', 'process-compose.log')
-# The Intel stable DMG and its archived release build have identical bytes.
-OFFICE_DMG_SHA256 = 'b9d0061af6f447c2aa3a866a11a77d66e56fe1b7cbd7020442ade7a92a3a6f6b'
+# The Apple Silicon stable DMG and its archived release build have identical bytes.
+OFFICE_DMG_SHA256 = '66524a2350123ab7dfd48c76be86f3e8e371fb2e2acb606cd0e734e9aa455454'
 OFFICE_DMG_SOURCES = (
-    ('https://download.documentfoundation.org/libreoffice/stable/26.8.3/mac/x86_64/LibreOffice_26.8.3_MacOS_x86-64.dmg', 300),
-    ('https://downloadarchive.documentfoundation.org/libreoffice/old/26.8.3.1/mac/x86_64/LibreOffice_26.8.3.1_MacOS_x86-64.dmg', 600),
+    ('https://download.documentfoundation.org/libreoffice/stable/26.8.3/mac/aarch64/LibreOffice_26.8.3_MacOS_aarch64.dmg', 300),
+    ('https://downloadarchive.documentfoundation.org/libreoffice/old/26.8.3.1/mac/aarch64/LibreOffice_26.8.3.1_MacOS_aarch64.dmg', 600),
 )
 
 
@@ -92,7 +93,22 @@ def start_runtime(p, env):
         run(command, env=env, timeout=2700)
 
 
+def verify_macos_arm64(*, with_node):
+    """Check the actual tools, since a translated process can select x64 dependencies."""
+    go = json.loads(subprocess.check_output(['go', 'env', '-json', 'GOHOSTARCH', 'GOARCH'],
+                                            text=True, timeout=30))
+    arch = {'runner': os.environ.get('RUNNER_ARCH', '').lower(), 'python': machine().lower(),
+            'go_host': go['GOHOSTARCH'], 'go_target': go['GOARCH']}
+    if with_node:
+        arch['node'] = subprocess.check_output(['node', '-p', 'process.arch'], text=True, timeout=30).strip()
+    print('macOS architectures: ' + json.dumps(arch), flush=True)
+    if any(value != 'arm64' for value in arch.values()):
+        raise RuntimeError('The macOS hosted job requires native ARM64 tools')
+
+
 def start(p):
+    if sys.platform == 'darwin':
+        verify_macos_arm64(with_node=True)
     p.manager.parent.mkdir(parents=True, exist_ok=True)
     install_font(p)
     env = environment(p, create=True)
@@ -162,7 +178,8 @@ def start(p):
     if not (p.home / 'connector-host-id').is_file():
         raise RuntimeError('Normal connector initialization did not create its host identity')
     e2e.write_json(p.output / 'hosted-runtime.json', {
-        'status': 'passed', 'platform': sys.platform, 'authentication': 'normal local admin-session bootstrap',
+        'status': 'passed', 'platform': sys.platform, 'architecture': machine().lower(),
+        'authentication': 'normal local admin-session bootstrap',
         'source_sha': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
         'workflows': workflows, 'business_cases_executed': False})
     print('Fresh LazyMind runtime and all three MCP workflow revisions verified.', flush=True)
@@ -295,12 +312,12 @@ def setup_codex_windows_sandbox(p, command):
 
 
 def download_workbuddy(root):
-    # These URLs and hashes are the vendor's public /v2/update metadata.
+    # Pin the official distribution bytes for each hosted platform.
     # Keep a fixed version; do not silently follow a new latest installer.
     distributions = {
-        'darwin-x64': ('zip', 'f17292ee0a9702670d739679b76d3a84a012dbd232f45c6479bf37cc00cf402c'),
+        'darwin-arm64': ('zip', 'fe5d9be52791bb10df320ff7f66a24923a279f588dfe55284911f30a64eaeef8'),
         'win32-x64-user': ('exe', '38841a16a766e488eeba9adf322b92239e69cbb7a309dac7a35fee495496441c')}
-    target = 'win32-x64-user' if platform.IS_WINDOWS else 'darwin-x64'
+    target = 'win32-x64-user' if platform.IS_WINDOWS else 'darwin-arm64'
     ext, digest = distributions[target]
     url = f'https://download.codebuddy.ai/workbuddy/saas/{target}/WorkBuddy-{target}-{WORKBUDDY_RELEASE}-0026dff0.{ext}'
     archive = root / ('workbuddy-download.' + ext)
@@ -322,6 +339,8 @@ def verify_workbuddy_desktop(p):
     """Install the pinned desktop release and exercise native auto-discovery."""
     if sys.platform not in ('win32', 'darwin'):
         raise RuntimeError('WorkBuddy desktop verification requires a macOS or Windows hosted runner')
+    if sys.platform == 'darwin':
+        verify_macos_arm64(with_node=False)
     archive, digest = download_workbuddy(p.root)
     print('Verified official WorkBuddy package SHA-256: ' + digest, flush=True)
     if platform.IS_WINDOWS:
@@ -392,7 +411,10 @@ def install_workbuddy(p, node):
                     rel = Path(entry.filename)
                     if rel.is_absolute() or '..' in rel.parts:
                         raise RuntimeError('Unsafe WorkBuddy archive entry')
-                    source.extract(entry, buddy)
+                    extracted = Path(source.extract(entry, buddy))
+                    # ZipFile drops the executable bit on native helpers such as rg and spawn-helper.
+                    if (entry.external_attr >> 16) & 0o100:
+                        extracted.chmod(extracted.stat().st_mode | 0o100)
     launchers = list(buddy.rglob('codebuddy'))
     launchers = [path for path in launchers if path.is_file() and path.parent.name == 'bin'
                  and (path.parent.parent / 'product.json').is_file()]
@@ -454,7 +476,7 @@ def install_agents(p, agent='all'):
             stream.write(f'{key}={value}\n')
 
 
-def install_office_intel(root):
+def install_office_arm64(root):
     app = root / 'LibreOffice.app'
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         dmg = Path(tmp) / 'office.dmg'
@@ -469,13 +491,14 @@ def install_office_intel(root):
                                check=True, timeout=seconds + 10)
                 with dmg.open('rb') as stream:
                     if hashlib.file_digest(stream, 'sha256').hexdigest() == OFFICE_DMG_SHA256:
+                        print('Verified LibreOffice ARM64 DMG SHA-256: ' + OFFICE_DMG_SHA256, flush=True)
                         break
                 print('::warning::LibreOffice DMG checksum mismatch', flush=True)
             except subprocess.SubprocessError as error:
                 print(f'::warning::LibreOffice download failed ({error})', flush=True)
             dmg.unlink(missing_ok=True)
         else:
-            raise RuntimeError('Neither official source supplied the verified Intel LibreOffice DMG')
+            raise RuntimeError('Neither official source supplied the verified ARM64 LibreOffice DMG')
         subprocess.run(['hdiutil', 'attach', '-readonly', '-nobrowse', '-noautoopen',
                         '-mountpoint', mount, '-quiet', dmg], check=True, timeout=90)
         try:
@@ -485,6 +508,12 @@ def install_office_intel(root):
     return app / 'Contents/MacOS/soffice'
 
 
+def supports_macos_arm64(binary):
+    # Check the binary before executing even --version to avoid starting Rosetta.
+    return binary.is_file() and subprocess.run(
+        ['/usr/bin/lipo', binary, '-verify_arch', 'arm64'], capture_output=True, timeout=30).returncode == 0
+
+
 def prepare_ppt_review(p):
     # Keep the interpreter symlink intact so it finds the algorithm venv.
     deps = p.build / 'deps/python'
@@ -492,7 +521,7 @@ def prepare_ppt_review(p):
         python = deps / 'windows-amd64/algorithm/Scripts/python.exe'
         office = Path(os.environ['ProgramFiles']) / 'LibreOffice/program/soffice.com'
     else:
-        python = deps / 'darwin-amd64/algorithm/bin/python'
+        python = deps / 'darwin-arm64/algorithm/bin/python'
         office = Path('/Applications/LibreOffice.app/Contents/MacOS/soffice')
     subprocess.run([python, '-c', 'import fitz, pptx'], check=True, timeout=60)
     if not office.is_file():
@@ -501,8 +530,10 @@ def prepare_ppt_review(p):
             office = Path(existing).resolve(strict=True)
         elif platform.IS_WINDOWS:
             subprocess.run(['choco', 'install', 'libreoffice-fresh', '-y', '--no-progress'], check=True, timeout=900)
-        else:
-            office = install_office_intel(p.root)
+    if not platform.IS_WINDOWS and not supports_macos_arm64(office):
+        office = install_office_arm64(p.root)
+        if not supports_macos_arm64(office):
+            raise RuntimeError(f'LibreOffice lacks native ARM64 support: {office}')
     version = subprocess.check_output([office, '--version'], text=True, timeout=120).strip()
     if not version.startswith('LibreOffice '):
         raise RuntimeError(f'Unexpected LibreOffice version from {office}: {version!r}')

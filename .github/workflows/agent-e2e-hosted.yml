@@ -28,9 +28,9 @@ on:
         options: [all, ppt, paper, meme]
         default: all
       platform:
-        description: Operating systems to verify
+        description: Operating systems to verify (macOS ARM64 or Windows x64)
         type: choice
-        options: [all, macos-15-intel, windows-2025]
+        options: [all, macos-26, windows-2025]
         default: all
       probe_only:
         description: Only call the genuine Agent MCP workflow catalog
@@ -105,7 +105,7 @@ jobs:
       matrix:
         # Nine 45-minute cases exceed the six-hour hosted job limit.
         agent: ${{ fromJSON((inputs.agent || 'all') == 'all' && (inputs.case || 'all') == 'all' && !inputs.probe_only && '["codex","workbuddy","deepseek-harness"]' || format('["{0}"]', inputs.agent || 'all')) }}
-        os: ${{ fromJSON((inputs.platform || 'all') == 'all' && '["macos-15-intel","windows-2025"]' || format('["{0}"]', inputs.platform)) }}
+        os: ${{ fromJSON((inputs.platform || 'all') == 'all' && '["macos-26","windows-2025"]' || format('["{0}"]', inputs.platform)) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     env:
@@ -251,7 +251,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.platform == 'all' && '["macos-15-intel","windows-2025"]' || format('["{0}"]', inputs.platform)) }}
+        os: ${{ fromJSON(inputs.platform == 'all' && '["macos-26","windows-2025"]' || format('["{0}"]', inputs.platform)) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:

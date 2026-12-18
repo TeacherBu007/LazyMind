@@ -16,6 +16,31 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 import agent_e2e_hosted as hosted
 
 
+class HostedArchitectureTests(unittest.TestCase):
+    def check_tools(self, *, runner='ARM64', python='arm64', host='arm64', target='arm64', node='arm64'):
+        outputs = [json.dumps({'GOHOSTARCH': host, 'GOARCH': target})]
+        if node is not None:
+            outputs.append(node + '\n')
+        with (
+            patch.dict(os.environ, {'RUNNER_ARCH': runner}),
+            patch.object(hosted, 'machine', return_value=python),
+            patch.object(subprocess, 'check_output', side_effect=outputs) as tools,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            hosted.verify_macos_arm64(with_node=node is not None)
+        self.assertEqual(tools.call_count, len(outputs))
+
+    def test_native_tools_and_desktop_without_node(self):
+        self.check_tools()
+        self.check_tools(node=None)
+
+    def test_rejects_mixed_architectures(self):
+        for tool, arch in [('runner', 'X64'), ('python', 'x86_64'), ('host', 'amd64'),
+                           ('target', 'amd64'), ('node', 'x64')]:
+            with self.subTest(tool=tool), self.assertRaisesRegex(RuntimeError, 'ARM64'):
+                self.check_tools(**{tool: arch})
+
+
 class HostedCliBuildTests(unittest.TestCase):
     timeout = ('internal/adapters/codex/adapter.go:12:2: github.com/pelletier/go-toml/v2@v2.4.3: '
                'Get "https://proxy.example.invalid/v2.zip?signature=private-fixture": '
@@ -104,6 +129,71 @@ class HostedRuntimeTests(unittest.TestCase):
 
 
 class HostedOfficeTests(unittest.TestCase):
+    def test_macos_uses_native_soffice_before_running_even_the_version_probe(self):
+        for installed, downloaded in (('arm64', None), ('intel', 'arm64'), (None, 'arm64'), (None, 'intel')):
+            with self.subTest(installed=installed, downloaded=downloaded), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                default = Path('/Applications/LibreOffice.app/Contents/MacOS/soffice')
+                pinned = root / 'LibreOffice.app/Contents/MacOS/soffice'
+                python = root / 'build/deps/python/darwin-arm64/algorithm/bin/python'
+                exported = root / 'github-env'
+                binaries = {default: installed, pinned: downloaded}
+                probes = []
+
+                def execute(command, **kwargs):
+                    if command[0] == python:
+                        self.assertEqual(command[1:], ['-c', 'import fitz, pptx'])
+                        return
+                    self.assertEqual(command, ['/usr/bin/lipo', command[1], '-verify_arch', 'arm64'])
+                    probes.append(command[1])
+                    return subprocess.CompletedProcess(command, int(binaries[command[1]] != 'arm64'))
+
+                with (
+                    patch.object(hosted.platform, 'IS_WINDOWS', False),
+                    patch.dict(os.environ, {'GITHUB_ENV': str(exported)}),
+                    patch.object(Path, 'is_file', lambda path: bool(binaries.get(path))),
+                    patch.object(hosted.shutil, 'which', return_value=None),
+                    patch.object(hosted, 'install_office_arm64', return_value=pinned) as install,
+                    patch.object(subprocess, 'run', side_effect=execute) as run,
+                    patch.object(subprocess, 'check_output', return_value='LibreOffice 26.8.3') as version,
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    p = SimpleNamespace(root=root, build=root / 'build')
+                    if downloaded == 'intel':
+                        with self.assertRaisesRegex(RuntimeError, 'native ARM64'):
+                            hosted.prepare_ppt_review(p)
+                        version.assert_not_called()
+                        self.assertFalse(exported.exists())
+                    else:
+                        hosted.prepare_ppt_review(p)
+                        selected = pinned if downloaded else default
+                        version.assert_called_once_with([selected, '--version'], text=True, timeout=120)
+                        self.assertIn(f'LAZYMIND_LIBREOFFICE_PATH={selected}', exported.read_text())
+                        self.assertIn(f'LAZYMIND_CI_PPT_PYTHON={python}', exported.read_text())
+                    self.assertEqual(run.call_args_list[0].args[0][0], python)
+                    self.assertEqual(install.call_count, int(bool(downloaded)))
+                    self.assertEqual(probes, [path for path, arch in binaries.items() if arch])
+
+    def test_windows_keeps_its_existing_renderer_and_interpreter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            office = root / 'LibreOffice/program/soffice.com'
+            office.parent.mkdir(parents=True)
+            office.touch()
+            exported = root / 'github-env'
+            with (
+                patch.object(hosted.platform, 'IS_WINDOWS', True),
+                patch.dict(os.environ, {'GITHUB_ENV': str(exported), 'ProgramFiles': str(root)}),
+                patch.object(subprocess, 'run') as run,
+                patch.object(subprocess, 'check_output', return_value='LibreOffice 26.8.3') as version,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                hosted.prepare_ppt_review(SimpleNamespace(root=root, build=root / 'build'))
+            python = root / 'build/deps/python/windows-amd64/algorithm/Scripts/python.exe'
+            run.assert_called_once_with([python, '-c', 'import fitz, pptx'], check=True, timeout=60)
+            version.assert_called_once_with([office, '--version'], text=True, timeout=120)
+            self.assertIn(f'LAZYMIND_LIBREOFFICE_PATH={office}', exported.read_text())
+
     def test_archive_replaces_interrupted_or_corrupt_download_before_mounting(self):
         for failure in ('eof', 'checksum', 'both_failed', 'copy_failed'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
@@ -117,6 +207,10 @@ class HostedOfficeTests(unittest.TestCase):
                         output = command[command.index('-o') + 1]
                         self.assertFalse(output.exists())
                         self.assertEqual(command[-1], hosted.OFFICE_DMG_SOURCES[len(calls) - 1][0])
+                        self.assertIn('/mac/aarch64/', command[-1])
+                        self.assertTrue(command[-1].endswith('_MacOS_aarch64.dmg'))
+                        for flag in ('--proto', '--proto-redir'):
+                            self.assertEqual(command[command.index(flag) + 1], '=https')
                         if len(calls) == 1 or failure == 'both_failed':
                             output.write_bytes(b'partial')
                             if failure == 'eof':
@@ -124,6 +218,7 @@ class HostedOfficeTests(unittest.TestCase):
                         else:
                             output.write_bytes(b'good')
                     elif command[:2] == ['hdiutil', 'attach']:
+                        self.assertIn('-readonly', command)
                         self.assertEqual(command[-1].read_bytes(), b'good')
                     elif command[0] == 'ditto' and failure == 'copy_failed':
                         raise subprocess.CalledProcessError(1, command)
@@ -133,14 +228,14 @@ class HostedOfficeTests(unittest.TestCase):
                       contextlib.redirect_stdout(io.StringIO())):
                     if failure == 'both_failed':
                         with self.assertRaisesRegex(RuntimeError, 'Neither official'):
-                            hosted.install_office_intel(root)
+                            hosted.install_office_arm64(root)
                         self.assertEqual(calls, ['curl', 'curl'])
                         continue
                     if failure == 'copy_failed':
                         with self.assertRaises(subprocess.CalledProcessError):
-                            hosted.install_office_intel(root)
+                            hosted.install_office_arm64(root)
                     else:
-                        self.assertEqual(hosted.install_office_intel(root), root / 'LibreOffice.app/Contents/MacOS/soffice')
+                        self.assertEqual(hosted.install_office_arm64(root), root / 'LibreOffice.app/Contents/MacOS/soffice')
                     self.assertEqual(calls, ['curl', 'curl', 'hdiutil', 'ditto', 'hdiutil'])
 
 

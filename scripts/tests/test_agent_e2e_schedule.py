@@ -12,6 +12,17 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ScheduleSnapshotTests(unittest.TestCase):
+    def test_macos_arm64_and_windows_in_both_hosted_matrices(self):
+        workflow = yaml.safe_load((ROOT / '.github/workflows/agent-e2e-hosted.yml').read_text())
+        triggers = workflow.get('on', workflow.get(True))  # PyYAML also reads 'on' as a boolean.
+        platforms = triggers['workflow_dispatch']['inputs']['platform']['options']
+        self.assertEqual(platforms, ['all', 'macos-26', 'windows-2025'])
+        for name in ('e2e', 'workbuddy-desktop'):
+            with self.subTest(job=name):
+                job = workflow['jobs'][name]
+                self.assertEqual(job['runs-on'], '${{ matrix.os }}')
+                self.assertIn('["macos-26","windows-2025"]', job['strategy']['matrix']['os'])
+
     def test_snapshot_tags_same_main_commit_without_moving_main(self):
         workflow = yaml.safe_load((ROOT / '.github/workflows/agent-e2e-hosted.yml').read_text())
         command = next(step['run'] for step in workflow['jobs']['snapshot']['steps']
